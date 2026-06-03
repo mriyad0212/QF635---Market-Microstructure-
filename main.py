@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 
 from market_data import MarketDataFeed
 from aggregator  import Aggregator
+from execution   import ExecutionGateway
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)-5.5s] %(message)s",
@@ -35,6 +36,13 @@ if __name__ == "__main__":
     feed.connect()   # spawns background Rust/tokio thread; returns immediately
 
     agg = Aggregator(depth_levels=5)
+
+    gw = ExecutionGateway(
+        api_key    = API_KEY    or "",
+        api_secret = API_SECRET or "",
+        symbol     = "BTCUSDT",
+        testnet    = True,       # change to False for live trading
+    )
 
     logging.info("Waiting for order book sync...")
     while not feed.is_synced():
