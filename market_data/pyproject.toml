@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "market_data"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.maturin]
+# Tells maturin which Cargo.toml to build (redundant here but explicit is better)
+manifest-path = "Cargo.toml"

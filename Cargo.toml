@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "market_data",
+    "aggregator",
+]
+resolver = "2"

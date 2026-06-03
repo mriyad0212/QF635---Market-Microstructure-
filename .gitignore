@@ -1,0 +1,21 @@
+# API keys — never commit these under any circumstances
+vault/
+*.env
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd         # compiled Rust extensions (Windows)
+*.so          # compiled Rust extensions (Linux/Mac)
+*.dylib       # compiled Rust extensions (macOS)
+
+# Rust build output (can be 1GB+, each person compiles their own)
+target/
+
+# IDE
+.idea/
+.vscode/
+*.iml
