@@ -1,0 +1,140 @@
+"""
+Order manager for live trading.
+
+TradingEngine / main.py uses OrderManager to submit orders. LiveOrderManager
+forwards orders to the Rust ExecutionGateway (Binance Futures REST API).
+A SimulatorOrderManager (in backtest/) implements the same interface for backtesting.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from backtest.common.interface_order import Side
+
+
+class OrderManager:
+    """Abstract base — both live and simulated order managers implement this."""
+
+    def place_limit_order(
+        self,
+        symbol: str,
+        side: Side,
+        price: float,
+        quantity: float,
+        post_only: bool = True,
+    ) -> bool:
+        raise NotImplementedError
+
+    def place_market_order(
+        self,
+        symbol: str,
+        side: Side,
+        quantity: float,
+        reference_price: float = 0.0,
+    ) -> bool:
+        raise NotImplementedError
+
+
+class LiveOrderManager(OrderManager):
+
+    def __init__(self, gateway, max_order_notional: float | None = None) -> None:
+        # gateway: execution.ExecutionGateway (Rust/PyO3)
+        self.gateway = gateway
+        self.max_order_notional: float | None = max_order_notional
+        self.last_rejection: dict | None = None
+
+    def place_limit_order(
+        self,
+        symbol: str,
+        side: Side,
+        price: float,
+        quantity: float,
+        post_only: bool = True,
+    ) -> bool:
+        self.last_rejection = None
+
+        if not self._is_order_notional_allowed(
+            symbol=symbol, side=side, price=price, quantity=quantity, order_type="LIMIT",
+        ):
+            return False
+
+        # GTX = Post-Only (maker-only); GTC = Good Till Cancelled
+        tif = "GTX" if post_only else "GTC"
+        result = self.gateway.limit_order(side.name, quantity, price, tif)
+
+        if not result.success:
+            logging.error(
+                "[LiveOrderManager] LIMIT order failed | %s %s %.6f @ %.2f error=%s",
+                symbol, side.name, quantity, price, result.error_msg,
+            )
+            return False
+
+        logging.info(
+            "[LiveOrderManager] LIMIT order placed | %s %s %.6f @ %.2f order_id=%s tif=%s",
+            symbol, side.name, quantity, price, result.order_id, tif,
+        )
+        return True
+
+    def place_market_order(
+        self,
+        symbol: str,
+        side: Side,
+        quantity: float,
+        reference_price: float = 0.0,
+    ) -> bool:
+        """
+        Place a market order.
+
+        reference_price: current mid price, used for notional check only.
+        Pass state.mid from the calling loop. If omitted, notional check is skipped.
+        """
+        self.last_rejection = None
+
+        if reference_price > 0 and not self._is_order_notional_allowed(
+            symbol=symbol, side=side, price=reference_price,
+            quantity=quantity, order_type="MARKET",
+        ):
+            return False
+
+        result = self.gateway.market_order(side.name, quantity)
+
+        if not result.success:
+            logging.error(
+                "[LiveOrderManager] MARKET order failed | %s %s %.6f error=%s",
+                symbol, side.name, quantity, result.error_msg,
+            )
+            return False
+
+        logging.info(
+            "[LiveOrderManager] MARKET order placed | %s %s %.6f order_id=%s",
+            symbol, side.name, quantity, result.order_id,
+        )
+        return True
+
+    def get_last_rejection(self) -> dict | None:
+        return self.last_rejection
+
+    def _is_order_notional_allowed(
+        self, symbol: str, side: Side, price: float, quantity: float, order_type: str,
+    ) -> bool:
+        order_notional = abs(price * quantity)
+
+        if self.max_order_notional is None or order_notional <= self.max_order_notional:
+            logging.info(
+                "[LiveOrderManager] %s order check passed | %s %s %.6f @ %.2f notional=%.2f",
+                order_type, symbol, side.name, quantity, price, order_notional,
+            )
+            return True
+
+        self.last_rejection = {
+            "symbol": symbol, "side": side.name, "quantity": quantity,
+            "price": price, "notional": order_notional,
+            "max_order_notional": self.max_order_notional,
+            "reason": f"notional {order_notional:.2f} > limit {self.max_order_notional:.2f}",
+        }
+        logging.error(
+            "[LiveOrderManager] %s order rejected | %s %s %.6f @ %.2f notional=%.2f max=%.2f",
+            order_type, symbol, side.name, quantity, price, order_notional, self.max_order_notional,
+        )
+        return False
