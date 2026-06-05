@@ -1,12 +1,13 @@
 use pyo3::prelude::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::models::{BalanceEntry, BalanceResult, OrderResponse, OrderResult};
+use crate::models::{BalanceEntry, BalanceResult, BinanceError, OrderResponse, OrderResult, PositionModeResponse};
 use crate::signer::sign_params;
 
-const ORDER_PATH:    &str = "/fapi/v1/order";
-const BALANCE_PATH:  &str = "/fapi/v2/balance";
-const LEVERAGE_PATH: &str = "/fapi/v1/leverage";
+const ORDER_PATH:         &str = "/fapi/v1/order";
+const BALANCE_PATH:       &str = "/fapi/v2/balance";
+const LEVERAGE_PATH:      &str = "/fapi/v1/leverage";
+const POSITION_MODE_PATH: &str = "/fapi/v1/positionSide/dual";
 
 // ---------------------------------------------------------------------------
 // ExecutionGateway — Python-facing class
@@ -75,6 +76,75 @@ impl ExecutionGateway {
                     return format!("HTTP {status}: {body}");
                 }
                 String::new()   // empty = success
+            }
+        }
+    }
+
+    /// Get the current position mode for the account.
+    /// Returns "ONE_WAY" (dualSidePosition=false) or "HEDGE" (dualSidePosition=true),
+    /// or an error message string on failure.
+    pub fn get_position_mode(&self) -> String {
+        let params: Vec<(&str, String)> = vec![
+            ("timestamp", now_millis()),
+        ];
+        let (query_string, signature) = sign_params(&params, &self.api_secret);
+        let url = format!("{}{POSITION_MODE_PATH}?{query_string}&signature={signature}", self.base_url);
+
+        let response = self.session
+            .get(&url)
+            .header("X-MBX-APIKEY", &self.api_key)
+            .send();
+
+        match response {
+            Err(e) => format!("Network error: {e}"),
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().unwrap_or_else(|_| status.to_string());
+                    return format!("HTTP {status}: {body}");
+                }
+                match resp.json::<PositionModeResponse>() {
+                    Err(e)   => format!("Parse error: {e}"),
+                    Ok(data) => if data.dual_side_position { "HEDGE".to_string() } else { "ONE_WAY".to_string() },
+                }
+            }
+        }
+    }
+
+    /// Set account to one-way position mode (dualSidePosition=false).
+    /// Required for the MA crossover flip logic (single order closes + opens).
+    /// Returns empty string on success, or an error message on failure.
+    /// Binance error -4059 ("No need to change") is treated as success.
+    pub fn set_one_way_mode(&self) -> String {
+        let params: Vec<(&str, String)> = vec![
+            ("dualSidePosition", "false".to_string()),
+            ("timestamp",        now_millis()),
+        ];
+        let (query_string, signature) = sign_params(&params, &self.api_secret);
+        let url = format!("{}{POSITION_MODE_PATH}?{query_string}&signature={signature}", self.base_url);
+
+        let response = self.session
+            .post(&url)
+            .header("X-MBX-APIKEY", &self.api_key)
+            .send();
+
+        match response {
+            Err(e) => format!("Network error: {e}"),
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return String::new();   // already done
+                }
+                // Parse the body to check for -4059 (already in one-way mode)
+                match resp.json::<BinanceError>() {
+                    Ok(err) if err.code == Some(-4059) => String::new(), // already one-way
+                    Ok(err) => format!(
+                        "Exchange error {}: {}",
+                        err.code.unwrap_or(0),
+                        err.msg.unwrap_or_default()
+                    ),
+                    Err(_) => format!("HTTP {status}"),
+                }
             }
         }
     }

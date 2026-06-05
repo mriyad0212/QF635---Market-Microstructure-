@@ -129,3 +129,17 @@ pub struct BalanceEntry {
     #[serde(rename = "availableBalance")]
     pub available_balance: String,
 }
+
+/// GET /fapi/v1/positionSide/dual response
+#[derive(Deserialize, Debug)]
+pub struct PositionModeResponse {
+    #[serde(rename = "dualSidePosition")]
+    pub dual_side_position: bool,
+}
+
+/// Generic Binance error response (code + msg)
+#[derive(Deserialize, Debug)]
+pub struct BinanceError {
+    pub code: Option<i64>,
+    pub msg:  Option<String>,
+}
