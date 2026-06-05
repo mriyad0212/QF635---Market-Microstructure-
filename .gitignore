@@ -1,7 +1,6 @@
 # API keys — never commit these under any circumstances
 vault/
 
-# Personal strategy and entry point — for individual use only, never shared
 personal/
 *.env
 .env
