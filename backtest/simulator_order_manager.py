@@ -44,26 +44,24 @@ class SimulatorOrderManager(OrderManager):
             symbol=symbol, side=side, price=price, quantity=quantity, post_only=post_only,
         )
 
-    def place_market_order(
-        self,
-        symbol: str,
-        side: Side,
-        quantity: float,
-        reference_price: float = 0.0,
-    ) -> bool:
+    def place_market_order(self, symbol: str, side: Side, quantity: float) -> bool:
         self.last_rejection = None
-        ref = reference_price or self._get_market_order_reference_price(symbol, side)
+        reference_price = self._get_market_order_reference_price(symbol, side)
 
-        if ref is None:
+        if reference_price is None:
             self.last_rejection = {
                 "symbol": symbol, "side": side.name, "quantity": quantity,
                 "price": 0.0, "notional": 0.0,
                 "max_order_notional": self.max_order_notional, "reason": "no_order_book",
             }
+            logging.error(
+                "[SimulatorOrderManager] market order rejected | %s %s %.6f reason=no_order_book",
+                symbol, side.name, quantity,
+            )
             return False
 
         if not self._is_order_notional_allowed(
-            symbol=symbol, side=side, price=ref, quantity=quantity, order_type="MARKET",
+            symbol=symbol, side=side, price=reference_price, quantity=quantity, order_type="MARKET",
         ):
             return False
 

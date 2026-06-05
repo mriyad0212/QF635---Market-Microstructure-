@@ -26,13 +26,7 @@ class OrderManager:
     ) -> bool:
         raise NotImplementedError
 
-    def place_market_order(
-        self,
-        symbol: str,
-        side: Side,
-        quantity: float,
-        reference_price: float = 0.0,
-    ) -> bool:
+    def place_market_order(self, symbol: str, side: Side, quantity: float) -> bool:
         raise NotImplementedError
 
 
@@ -43,6 +37,9 @@ class LiveOrderManager(OrderManager):
         self.gateway = gateway
         self.max_order_notional: float | None = max_order_notional
         self.last_rejection: dict | None = None
+        # last_order_id is set after every successful placement so callers
+        # can retrieve it for fill polling (gw.query_order) and cancellations.
+        self.last_order_id: int = 0
 
     def place_limit_order(
         self,
@@ -70,28 +67,25 @@ class LiveOrderManager(OrderManager):
             )
             return False
 
+        self.last_order_id = result.order_id
         logging.info(
             "[LiveOrderManager] LIMIT order placed | %s %s %.6f @ %.2f order_id=%s tif=%s",
             symbol, side.name, quantity, price, result.order_id, tif,
         )
         return True
 
-    def place_market_order(
-        self,
-        symbol: str,
-        side: Side,
-        quantity: float,
-        reference_price: float = 0.0,
-    ) -> bool:
-        """
-        Place a market order.
-
-        reference_price: current mid price, used for notional check only.
-        Pass state.mid from the calling loop. If omitted, notional check is skipped.
-        """
+    def place_market_order(self, symbol: str, side: Side, quantity: float) -> bool:
         self.last_rejection = None
+        reference_price = self._get_market_order_reference_price(symbol, side)
 
-        if reference_price > 0 and not self._is_order_notional_allowed(
+        if reference_price is None:
+            # Rust ExecutionGateway has no order book — market data lives in the
+            # separate market_data/ module. Skip the notional check and proceed.
+            logging.warning(
+                "[LiveOrderManager] no order book for notional check | %s %s %.6f — proceeding",
+                symbol, side.name, quantity,
+            )
+        elif not self._is_order_notional_allowed(
             symbol=symbol, side=side, price=reference_price,
             quantity=quantity, order_type="MARKET",
         ):
@@ -106,6 +100,7 @@ class LiveOrderManager(OrderManager):
             )
             return False
 
+        self.last_order_id = result.order_id
         logging.info(
             "[LiveOrderManager] MARKET order placed | %s %s %.6f order_id=%s",
             symbol, side.name, quantity, result.order_id,
@@ -114,6 +109,19 @@ class LiveOrderManager(OrderManager):
 
     def get_last_rejection(self) -> dict | None:
         return self.last_rejection
+
+    def _get_market_order_reference_price(self, symbol: str, side: Side) -> float | None:
+        # The Rust ExecutionGateway is a REST-only order client — it does not
+        # maintain a live order book. Market data is handled by market_data/.
+        # Return None to signal that the notional check should be skipped.
+        try:
+            book = self.gateway.get_order_book(symbol)
+        except Exception:
+            return None
+
+        if side == Side.BUY:
+            return book.get_best_ask()
+        return book.get_best_bid()
 
     def _is_order_notional_allowed(
         self, symbol: str, side: Side, price: float, quantity: float, order_type: str,
