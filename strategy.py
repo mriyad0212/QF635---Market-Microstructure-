@@ -2,8 +2,6 @@
 Team strategy — Module 3.
 
 Implement compute_signals() to return a list of action dicts.
-The interface must match personal/strategy.py exactly so main.py
-works identically for both team and personal runs.
 
 Action dict types returned by compute_signals():
   {'action': 'ENTER_LIMIT',  'position_id': int, 'price': float}

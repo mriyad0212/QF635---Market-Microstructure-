@@ -2,6 +2,7 @@
 vault/
 
 personal/
+CLAUDE.md
 *.env
 .env
 
