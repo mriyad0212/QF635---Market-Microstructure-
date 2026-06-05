@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import logging
 from pathlib import Path
@@ -23,10 +24,16 @@ load_dotenv(dotenv_path=VAULT_PATH)
 API_KEY    = os.getenv("API_KEY")
 API_SECRET = os.getenv("API_SECRET")
 
-if API_KEY and API_SECRET:
-    logging.info("API credentials loaded.")
-else:
-    logging.warning(f"No credentials found at {VAULT_PATH} -- see SETUP.md")
+if not API_KEY or not API_SECRET:
+    logging.error(f"No credentials found at {VAULT_PATH} -- see SETUP.md")
+    sys.exit(1)
+
+logging.info("API credentials loaded.")
+
+# ---------------------------------------------------------------------------
+# Tuning — adjust before running
+# ---------------------------------------------------------------------------
+LEVERAGE = 1       # 1–125; set to 1 for no leverage (safe default)
 
 # ---------------------------------------------------------------------------
 # Main application loop
@@ -38,11 +45,17 @@ if __name__ == "__main__":
     agg = Aggregator(depth_levels=5)
 
     gw = ExecutionGateway(
-        api_key    = API_KEY    or "",
-        api_secret = API_SECRET or "",
+        api_key    = API_KEY,
+        api_secret = API_SECRET,
         symbol     = "BTCUSDT",
         testnet    = True,       # change to False for live trading
     )
+
+    err = gw.set_leverage(LEVERAGE)
+    if err:
+        logging.error(f"Failed to set leverage: {err}")
+        sys.exit(1)
+    logging.info(f"Leverage set to {LEVERAGE}x.")
 
     logging.info("Waiting for order book sync...")
     while not feed.is_synced():

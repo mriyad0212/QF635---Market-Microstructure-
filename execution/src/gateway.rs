@@ -4,8 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::models::{BalanceEntry, BalanceResult, OrderResponse, OrderResult};
 use crate::signer::sign_params;
 
-const ORDER_PATH:   &str = "/fapi/v1/order";
-const BALANCE_PATH: &str = "/fapi/v2/balance";
+const ORDER_PATH:    &str = "/fapi/v1/order";
+const BALANCE_PATH:  &str = "/fapi/v2/balance";
+const LEVERAGE_PATH: &str = "/fapi/v1/leverage";
 
 // ---------------------------------------------------------------------------
 // ExecutionGateway — Python-facing class
@@ -40,6 +41,41 @@ impl ExecutionGateway {
             base_url,
             symbol:     symbol.to_uppercase(),
             session:    reqwest::blocking::Client::new(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Account setup
+    // -----------------------------------------------------------------------
+
+    /// Set leverage for the gateway's symbol.
+    /// Call once on startup before placing orders.
+    /// Returns an empty string on success, or an error message on failure.
+    pub fn set_leverage(&self, leverage: u32) -> String {
+        let params: Vec<(&str, String)> = vec![
+            ("symbol",    self.symbol.clone()),
+            ("leverage",  leverage.to_string()),
+            ("timestamp", now_millis()),
+        ];
+
+        let (query_string, signature) = sign_params(&params, &self.api_secret);
+        let url = format!("{}{LEVERAGE_PATH}?{query_string}&signature={signature}", self.base_url);
+
+        let response = self.session
+            .post(&url)
+            .header("X-MBX-APIKEY", &self.api_key)
+            .send();
+
+        match response {
+            Err(e) => format!("Network error: {e}"),
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().unwrap_or_else(|_| status.to_string());
+                    return format!("HTTP {status}: {body}");
+                }
+                String::new()   // empty = success
+            }
         }
     }
 
