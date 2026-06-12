@@ -82,6 +82,7 @@ class TradingEngine:
         dashboard_file: str | Path | None = None,
         kill_switch_file: str | Path | None = None,
         exit_program_file: str | Path | None = None,
+        circuit_breaker_pct: float = 0.0,
     ) -> None:
         self.gateway: Gateway = gateway
         self.strategy: Strategy = strategy
@@ -99,6 +100,7 @@ class TradingEngine:
         self.exit_program_file: Path = Path(
             exit_program_file or EXIT_PROGRAM_STATE_FILE
         )
+        self.circuit_breaker_pct = circuit_breaker_pct
         self.last_book: dict[str, OrderBook] = {}
         self.order_history: list[dict] = []
         self.order_history_by_id: dict[str, dict] = {}
@@ -241,6 +243,13 @@ class TradingEngine:
             )
             return False
 
+        if self._is_circuit_breaker_active():
+            logging.warning(
+                "[BacktestEngine] LIMIT order blocked by circuit breaker | drawdown=%.4f%%",
+                abs(self.risk_manager.get_max_drawdown_pct()) * 100,
+            )
+            return False
+
         logging.debug(
             "[TradingEngine] send_limit_order | %s %s %.6f @ %.2f post_only=%s",
             symbol, side.name, quantity, price, post_only,
@@ -257,6 +266,13 @@ class TradingEngine:
             )
             return False
 
+        if self._is_circuit_breaker_active():
+            logging.warning(
+                "[BacktestEngine] MARKET order blocked by circuit breaker | drawdown=%.4f%%",
+                abs(self.risk_manager.get_max_drawdown_pct()) * 100,
+            )
+            return False
+
         logging.debug(
             "[TradingEngine] send_market_order | %s %s %.6f",
             symbol, side.name, quantity,
@@ -264,6 +280,11 @@ class TradingEngine:
         return self.order_manager.place_market_order(
             symbol=symbol, side=side, quantity=quantity,
         )
+
+    def _is_circuit_breaker_active(self) -> bool:
+        if self.circuit_breaker_pct <= 0.0:
+            return False
+        return abs(self.risk_manager.get_max_drawdown_pct()) >= self.circuit_breaker_pct
 
     def is_kill_switch_active(self) -> bool:
         try:

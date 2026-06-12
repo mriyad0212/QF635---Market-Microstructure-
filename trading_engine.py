@@ -55,6 +55,7 @@ class TradingEngine:
         dashboard_file: str | Path | None = None,
         kill_switch_file: str | Path | None = None,
         exit_program_file: str | Path | None = None,
+        circuit_breaker_pct: float = 0.0,
     ) -> None:
         self.feed = feed
         self.gw = gw
@@ -70,6 +71,7 @@ class TradingEngine:
         )
         self.kill_switch_file = Path(kill_switch_file or _STATE_DIR / "kill_switch_state.json")
         self.exit_program_file = Path(exit_program_file or _STATE_DIR / "exit_program_state.json")
+        self.circuit_breaker_pct = circuit_breaker_pct
 
         self.order_history: list[dict] = []
         self.order_history_by_id: dict[str, dict] = {}
@@ -179,6 +181,17 @@ class TradingEngine:
                           symbol, side.name, quantity)
             return False
 
+        if self._is_circuit_breaker_active():
+            self._record_rejected_order(symbol, side, quantity, 0.0, "MARKET",
+                                        rejection_reason="circuit_breaker")
+            logging.error(
+                "[TradingEngine] MARKET order blocked by circuit breaker | "
+                "drawdown=%.4f%% threshold=%.2f%%",
+                abs(self.risk_manager.get_max_drawdown_pct()) * 100,
+                self.circuit_breaker_pct * 100,
+            )
+            return False
+
         logging.info("[TradingEngine] send_market_order | %s %s %.6f", symbol, side.name, quantity)
         order_sent = self.order_manager.place_market_order(symbol, side, quantity)
 
@@ -237,6 +250,17 @@ class TradingEngine:
                           symbol, side.name, quantity, price)
             return False
 
+        if self._is_circuit_breaker_active():
+            self._record_rejected_order(symbol, side, quantity, price, "LIMIT",
+                                        rejection_reason="circuit_breaker")
+            logging.error(
+                "[TradingEngine] LIMIT order blocked by circuit breaker | "
+                "drawdown=%.4f%% threshold=%.2f%%",
+                abs(self.risk_manager.get_max_drawdown_pct()) * 100,
+                self.circuit_breaker_pct * 100,
+            )
+            return False
+
         logging.info("[TradingEngine] send_limit_order | %s %s %.6f @ %.2f post_only=%s",
                      symbol, side.name, quantity, price, post_only)
         order_sent = self.order_manager.place_limit_order(symbol, side, price, quantity, post_only)
@@ -247,6 +271,11 @@ class TradingEngine:
         return order_sent
 
     # ── Kill switch + exit monitor ────────────────────────────────────────────
+
+    def _is_circuit_breaker_active(self) -> bool:
+        if self.circuit_breaker_pct <= 0.0:
+            return False
+        return abs(self.risk_manager.get_max_drawdown_pct()) >= self.circuit_breaker_pct
 
     def is_kill_switch_active(self) -> bool:
         try:
@@ -331,8 +360,10 @@ class TradingEngine:
                 "current_drawdown":     self.risk_manager.get_current_drawdown(),
                 "current_drawdown_pct": self.risk_manager.get_current_drawdown_pct(),
                 "max_drawdown":         self.risk_manager.get_max_drawdown(),
-                "max_drawdown_pct":     self.risk_manager.get_max_drawdown_pct(),
-                "equity_curve":         self.risk_manager.get_equity_curve()[-1000:],
+                "max_drawdown_pct":        self.risk_manager.get_max_drawdown_pct(),
+                "equity_curve":            self.risk_manager.get_equity_curve()[-1000:],
+                "circuit_breaker_active":  self._is_circuit_breaker_active(),
+                "circuit_breaker_pct":     self.circuit_breaker_pct,
             },
             positions=self.position_manager.get_positions_snapshot(),
             orders=self.get_order_history(),
