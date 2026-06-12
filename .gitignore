@@ -1,7 +1,6 @@
 # API keys — never commit these under any circumstances
 vault/
 
-personal/
 CLAUDE.md
 *.env
 .env
