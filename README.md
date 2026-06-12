@@ -167,13 +167,29 @@ The infrastructure is complete. The remaining work is all in **strategy logic**:
    interface (`on_orderbook`, `on_execution`) and order type split (limit entries, market
    exits) are already wired. Only `_trade_to_signal` needs to change.
 
-2. **Add a stop-loss** — inside `_trade_to_signal` or as a separate `on_orderbook` check:
-   if `current_pnl < -SL_DOLLARS`, call `trading_engine.place_market_order(...)` to flatten.
+2. **Wire `aggregator` into the live engine** — the `aggregator` Rust module already
+   computes `book_imbalance` and `microprice`, but these values are not currently available
+   inside `on_orderbook`. The live engine's bridge thread (`_poll_orderbook_forever` in
+   `trading_engine.py`) builds an `OrderBook` from raw bid/ask levels but does not call
+   `aggregator.compute()`. Two options:
+   - **Option A (simpler):** compute OBI and microprice directly from the `OrderBook` object
+     inside `strategy.on_orderbook` — the raw bid/ask levels are available via
+     `book.get_best_bid()`, `book.get_best_ask()`, and the full `bids`/`asks` lists.
+   - **Option B (reuse Rust):** instantiate `Aggregator` in `trading_engine.py`, call
+     `agg.compute(bids, asks, timestamp)` in the poll loop, and pass the resulting
+     `MarketState` to the strategy alongside the `VenueOrderBook`.
+   Option A requires no changes to `trading_engine.py` and is sufficient for OBI from
+   top-of-book. Option B is cleaner if the strategy needs deeper-level aggregation.
 
-3. **Extend backtest data** — edit `download_data.py` to pull more days and re-run
+3. **Add a stop-loss** — inside `on_orderbook`: if `trading_engine.get_position(symbol) != 0`
+   and unrealized PnL crosses `-SL_DOLLARS`, call `trading_engine.place_market_order(...)`
+   to flatten. Market order bypasses GTX and guarantees exit.
+
+4. **Extend backtest data** — edit `download_data.py` to pull more days and re-run
    `main_ma_backtest.py`. The backtest pipeline is data-agnostic.
 
-4. **Wire analytics** — call `calc_whites_reality_check` and `calc_portfolio_var` from
+5. **Wire analytics** — call `calc_whites_reality_check` and `calc_portfolio_var` from
    `main_ma_backtest.py` to complete the §9 report section.
 
-5. **Compile `execution/`** — add to SETUP.md (currently missing from the compile steps).
+6. **Compile `execution/`** — already fixed in SETUP.md; confirm teammates recompile after
+   pulling.
