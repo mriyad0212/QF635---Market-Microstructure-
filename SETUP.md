@@ -61,6 +61,10 @@ cd ..
 cd aggregator
 python -m maturin develop
 cd ..
+
+cd execution
+python -m maturin develop
+cd ..
 ```
 
 This takes ~1-2 minutes on first run (downloads Rust dependencies), ~20 seconds on subsequent runs.
