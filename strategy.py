@@ -169,10 +169,12 @@ class Strategy:
             current_position, target_position,
         )
 
+        self.has_pending_order[symbol] = True
         order_sent = self.trading_engine.place_market_order(
             symbol=symbol, side=side, quantity=quantity,
         )
-        self.has_pending_order[symbol] = order_sent
+        if not order_sent:
+            self.has_pending_order[symbol] = False
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
