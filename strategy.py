@@ -1,83 +1,204 @@
 """
-Team strategy — Module 3.
+Team strategy — Moving Average Crossover.
 
-Implement compute_signals() to return a list of action dicts.
+Faithful port of the course week_07/strategy_ma.py adapted to this project's
+import paths. Uses the TradingEngine callback interface:
 
-Action dict types returned by compute_signals():
-  {'action': 'ENTER_LIMIT',  'position_id': int, 'price': float}
-  {'action': 'CANCEL_ENTRY', 'position_id': int, 'order_id': int|None, 'reason': str}
-  {'action': 'EXIT_TP',      'position_id': int, 'entry_price': float}
-  {'action': 'EXIT_SL',      'position_id': int, 'entry_price': float}
-  {'action': 'EXIT_TREND',   'position_id': int, 'entry_price': float}
+    strategy.set_trading_engine(engine)   called once at startup
+    strategy.on_orderbook(venue_book)     called on every order book update
+    strategy.on_agg_trade(trade)          no-op for this strategy
+    strategy.on_execution(order_event)    clears the pending-order flag on fill
+
+Signal logic (from course):
+    - collect mid-price history per symbol in a rolling window
+    - compute short SMA and long SMA each bar
+    - short MA > long MA  → target LONG  (enter at +trade_quantity)
+    - short MA < long MA  → target SHORT (enter at -trade_quantity)
+    - edge-triggered: act only when the signal changes, not every bar
+
+Multi-symbol native: on_orderbook carries the symbol in the OrderBook; each
+symbol keeps its own MA window and signal state.
+
+Tuning: SHORT_WINDOW, LONG_WINDOW, TRADE_QUANTITY as constructor kwargs.
 """
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import deque
+
+from backtest.common.interface_book import VenueOrderBook
+from backtest.common.interface_order import OrderEvent, Side
+from backtest.common.interface_trade import AggTrade
 
 
 class Strategy:
-    # ── Fee constants (read by main.py for PnL calculation) ──────────────────
-    MAKER_FEE  = 0.0002   # 0.02% — limit entry
-    TAKER_FEE  = 0.0004   # 0.04% — market exit
 
-    def __init__(self):
-        self.positions     = []    # list of position dicts
-        self._next_id      = 0
+    def __init__(
+        self,
+        name: str = "MovingAverageCrossover",
+        short_window: int = 10,
+        long_window: int = 30,
+        trade_quantity: float = 0.001,
+        trade_on_first_signal: bool = True,
+        log_interval_seconds: float = 1.0,
+    ) -> None:
+        if short_window <= 0:
+            raise ValueError("short_window must be positive")
+        if long_window <= short_window:
+            raise ValueError("long_window must be larger than short_window")
+        if trade_quantity <= 0:
+            raise ValueError("trade_quantity must be positive")
 
-        # Expose for logging in main.py (set to None if strategy has no EMAs)
-        self.last_fast_ema = None
-        self.last_slow_ema = None
+        self.name = name
+        self.short_window = short_window
+        self.long_window = long_window
+        self.trade_quantity = trade_quantity
+        self.trade_on_first_signal = trade_on_first_signal
+        self.log_interval_seconds = log_interval_seconds
 
-    # ── Callbacks called by main.py ───────────────────────────────────────────
+        self.trading_engine = None
 
-    def on_order_placed(self, position_id: int, order_id: int):
-        """Store exchange order id on the pending position."""
-        pos = self._find(position_id)
-        if pos:
-            pos['order_id'] = order_id
+        # Per-symbol state
+        self.mid_prices: dict[str, deque[float]] = {}
+        self.last_signal: dict[str, int] = {}
+        self.has_pending_order: dict[str, bool] = {}
+        self.last_log_time: dict[str, float] = {}
 
-    def on_filled(self, position_id: int, fill_price: float):
-        """Mark position as LONG with confirmed fill price."""
-        pos = self._find(position_id)
-        if pos:
-            pos['status']      = 'LONG'
-            pos['entry_price'] = fill_price
+    def set_trading_engine(self, trading_engine) -> None:
+        self.trading_engine = trading_engine
 
-    def on_removed(self, position_id: int):
-        """Remove a position."""
-        self.positions = [p for p in self.positions if p['id'] != position_id]
+    # ── Callbacks ─────────────────────────────────────────────────────────────
 
-    # ── Signal generation ─────────────────────────────────────────────────────
+    def on_orderbook(self, venue_order_book: VenueOrderBook) -> None:
+        if self.trading_engine is None:
+            return
 
-    def compute_signals(self, state, bids, asks) -> list:
-        """
-        Called every 100ms with current market state.
+        book = venue_order_book.get_book()
+        symbol = book.contract_name
+        mid_price = (book.get_best_bid() + book.get_best_ask()) / 2.0
 
-        state.mid           — current mid price
-        state.spread        — bid-ask spread
-        state.microprice    — size-weighted mid
-        state.book_imbalance — OBI [-1, +1]
-        state.is_valid      — False if book is empty
+        if symbol not in self.mid_prices:
+            self.mid_prices[symbol] = deque(maxlen=self.long_window)
 
-        Return a list of action dicts (see module docstring).
-        Return [] to do nothing this bar.
-        """
-        # TODO: implement team strategy here
-        return []
+        prices = self.mid_prices[symbol]
+        prices.append(mid_price)
+
+        if len(prices) < self.long_window:
+            self.trading_engine.update_strategy_analytics({
+                "symbol":    symbol,
+                "window":    f"{len(prices)}/{self.long_window}",
+                "mid_price": mid_price,
+                "signal":    "WARMING_UP",
+            })
+            self._log_waiting_for_window(symbol, len(prices))
+            return
+
+        short_ma = self._calculate_average(list(prices)[-self.short_window:])
+        long_ma  = self._calculate_average(prices)
+        signal   = self._get_signal(short_ma, long_ma)
+
+        previous_signal  = self.last_signal.get(symbol)
+        current_position = self.trading_engine.get_position(symbol)
+        target_position  = signal * self.trade_quantity
+
+        self.trading_engine.update_strategy_analytics({
+            "symbol":           symbol,
+            "mid_price":        mid_price,
+            "short_ma":         short_ma,
+            "long_ma":          long_ma,
+            "signal":           self._format_signal(signal),
+            "current_position": current_position,
+            "target_position":  target_position,
+        })
+
+        if previous_signal is None:
+            self.last_signal[symbol] = signal
+            if not self.trade_on_first_signal:
+                return
+            # fall through to trade to the initial signal
+
+        elif signal == 0 or signal == previous_signal:
+            return   # no change — hold
+
+        self.last_signal[symbol] = signal
+        self._trade_to_signal(symbol, signal, short_ma, long_ma, mid_price)
+
+    def on_agg_trade(self, trade: AggTrade) -> None:
+        pass
+
+    def on_execution(self, order_event: OrderEvent) -> None:
+        terminal_statuses = {"FILLED", "CANCELED", "FAILED", "EXPIRED", "EXPIRED_IN_MATCH"}
+        if order_event.status.name in terminal_statuses:
+            self.has_pending_order[order_event.contract_name] = False
+
+    # ── Signal execution ──────────────────────────────────────────────────────
+
+    def _trade_to_signal(
+        self,
+        symbol: str,
+        signal: int,
+        short_ma: float,
+        long_ma: float,
+        mid_price: float,
+    ) -> None:
+        if self.trading_engine is None:
+            return
+
+        if self.has_pending_order.get(symbol, False):
+            logging.info("[%s] signal ignored while order is pending | %s", self.name, symbol)
+            return
+
+        target_position  = signal * self.trade_quantity
+        current_position = self.trading_engine.get_position(symbol)
+        order_quantity   = target_position - current_position
+
+        if abs(order_quantity) < 1e-9:
+            return
+
+        side     = Side.BUY if order_quantity > 0 else Side.SELL
+        quantity = abs(order_quantity)
+
+        logging.info(
+            "[%s] SIGNAL %s | %s mid=%.2f short_ma=%.2f long_ma=%.2f "
+            "current_position=%.6f target_position=%.6f",
+            self.name,
+            "LONG" if signal > 0 else "SHORT",
+            symbol, mid_price, short_ma, long_ma,
+            current_position, target_position,
+        )
+
+        order_sent = self.trading_engine.place_market_order(
+            symbol=symbol, side=side, quantity=quantity,
+        )
+        self.has_pending_order[symbol] = order_sent
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
-    def _find(self, position_id: int):
-        for p in self.positions:
-            if p['id'] == position_id:
-                return p
-        return None
+    def _get_signal(self, short_ma: float, long_ma: float) -> int:
+        if short_ma > long_ma:
+            return 1
+        if short_ma < long_ma:
+            return -1
+        return 0
 
-    def _new_position(self) -> dict:
-        pos = {
-            'id':           self._next_id,
-            'status':       'PENDING',
-            'order_id':     None,
-            'entry_price':  0.0,
-            'pending_bars': 0,
-        }
-        self._next_id += 1
-        self.positions.append(pos)
-        return pos
+    def _calculate_average(self, values) -> float:
+        return sum(values) / len(values)
+
+    def _format_signal(self, signal: int) -> str:
+        if signal > 0:
+            return "LONG"
+        if signal < 0:
+            return "SHORT"
+        return "FLAT"
+
+    def _log_waiting_for_window(self, symbol: str, current_size: int) -> None:
+        now = time.time()
+        if now - self.last_log_time.get(symbol, 0.0) < self.log_interval_seconds:
+            return
+        self.last_log_time[symbol] = now
+        logging.info(
+            "[%s] Waiting for MA window | %s %s/%s",
+            self.name, symbol, current_size, self.long_window,
+        )
