@@ -7,9 +7,18 @@ This class exposes the same callback shape that a live trading engine expects:
     - register_execution_callback(...)
     - get_order_book(symbol)
     - place_market_order(...)
+    - place_limit_order(...)    ← resting GTX limits simulated (fill on price cross)
+    - cancel_limit_order(...)   ← removes a resting limit and fires CANCELED event
 
 Market data is replayed from a price DataFrame. Market orders are filled
-immediately against the current simulated top of book.
+immediately. GTX (post-only) limit orders rest in a queue and are checked each
+bar: buy fills when ask ≤ limit_price; sell fills when bid ≥ limit_price.
+
+Fill condition for a GTX maker order posted at best bid/ask:
+    buy at P = mid_t - half_spread  →  fills when  ask_t+N ≤ P
+                                     →  i.e.        mid_t+N ≤ mid_t - spread
+This requires price to reverse by ≥ 1 spread width — correctly conservative for
+maker fills in a trend-following context.
 """
 
 from __future__ import annotations
@@ -43,6 +52,7 @@ class SimulatedGateway:
         self.execution_callbacks = []
 
         self.order_books: dict[str, OrderBook] = {}
+        self.resting_orders: list[dict] = []   # pending limit orders awaiting fill
         self.current_bar_index: int = -1
         self.current_time = None
         self.next_order_id: int = 1
@@ -76,6 +86,10 @@ class SimulatedGateway:
                 self.order_books[symbol] = book
                 venue_order_book = VenueOrderBook(self.exchange_name, book)
 
+                # Check resting orders with this bar's prices BEFORE firing callbacks.
+                # Orders placed in a previous bar's callback are eligible to fill here.
+                self._check_resting_orders(symbol)
+
                 for callback in self.orderbook_callbacks:
                     callback(venue_order_book)
 
@@ -100,30 +114,19 @@ class SimulatedGateway:
         symbol = symbol.upper()
         book = self.get_order_book(symbol)
 
-        if side == Side.BUY:
-            fill_price = book.get_best_ask()
-        else:
-            fill_price = book.get_best_bid()
+        fill_price = book.get_best_ask() if side == Side.BUY else book.get_best_bid()
 
         order_id = self._next_order_id()
         self._emit_order_event(
-            symbol=symbol,
-            order_id=order_id,
-            side=side,
-            price=0.0,
-            quantity=0.0,
-            execution_type=ExecutionType.NEW,
-            status=OrderStatus.NEW,
+            symbol=symbol, order_id=order_id, side=side,
+            price=0.0, quantity=0.0,
+            execution_type=ExecutionType.NEW, status=OrderStatus.NEW,
             order_type="MARKET",
         )
         self._emit_order_event(
-            symbol=symbol,
-            order_id=order_id,
-            side=side,
-            price=fill_price,
-            quantity=quantity,
-            execution_type=ExecutionType.TRADE,
-            status=OrderStatus.FILLED,
+            symbol=symbol, order_id=order_id, side=side,
+            price=fill_price, quantity=quantity,
+            execution_type=ExecutionType.TRADE, status=OrderStatus.FILLED,
             order_type="MARKET",
         )
         return True
@@ -139,20 +142,80 @@ class SimulatedGateway:
         symbol = symbol.upper()
         book = self.get_order_book(symbol)
 
-        if post_only:
-            logging.warning("[SimulatedGateway] post-only resting limit orders are not simulated")
-            return False
-
         is_marketable = (
-            side == Side.BUY and price >= book.get_best_ask()
-        ) or (
-            side == Side.SELL and price <= book.get_best_bid()
+            (side == Side.BUY  and book.get_best_ask() <= price) or
+            (side == Side.SELL and book.get_best_bid() >= price)
         )
-        if not is_marketable:
-            logging.warning("[SimulatedGateway] non-marketable limit orders are not simulated")
+
+        if post_only and is_marketable:
+            # GTX order would cross the book — Binance rejects it (taker)
+            logging.warning(
+                "[SimulatedGateway] GTX rejected — would cross book | %s %s @ %.2f",
+                symbol, side.name, price,
+            )
             return False
 
-        return self.place_market_order(symbol=symbol, side=side, quantity=quantity)
+        if not post_only and is_marketable:
+            # Non-post-only marketable limit: fill immediately as market order
+            return self.place_market_order(symbol=symbol, side=side, quantity=quantity)
+
+        # Resting limit: queue for fill on future bars
+        order_id = self._next_order_id()
+        self._emit_order_event(
+            symbol=symbol, order_id=order_id, side=side,
+            price=0.0, quantity=0.0,
+            execution_type=ExecutionType.NEW, status=OrderStatus.NEW,
+            order_type="LIMIT",
+        )
+        self.resting_orders.append(dict(
+            order_id=order_id, symbol=symbol, side=side,
+            price=price, quantity=quantity,
+        ))
+        logging.info(
+            "[SimulatedGateway] LIMIT queued | %s %s @ %.2f qty=%.6f order_id=%s",
+            symbol, side.name, price, quantity, order_id,
+        )
+        return True
+
+    def cancel_limit_order(self, order_id: str) -> bool:
+        for order in list(self.resting_orders):
+            if order["order_id"] == order_id:
+                self.resting_orders.remove(order)
+                self._emit_order_event(
+                    symbol=order["symbol"], order_id=order_id, side=order["side"],
+                    price=0.0, quantity=0.0,
+                    execution_type=ExecutionType.CANCELED, status=OrderStatus.CANCELED,
+                    order_type="LIMIT",
+                )
+                return True
+        return False
+
+    # ── Internal helpers ──────────────────────────────────────────────────────
+
+    def _check_resting_orders(self, symbol: str) -> None:
+        """Fill any resting limit orders whose price has been reached this bar."""
+        book = self.order_books.get(symbol)
+        if not book:
+            return
+
+        best_ask = book.get_best_ask()
+        best_bid = book.get_best_bid()
+
+        filled = [
+            o for o in self.resting_orders
+            if o["symbol"] == symbol and (
+                (o["side"] == Side.BUY  and best_ask <= o["price"]) or
+                (o["side"] == Side.SELL and best_bid >= o["price"])
+            )
+        ]
+        for order in filled:
+            self.resting_orders.remove(order)
+            self._emit_order_event(
+                symbol=order["symbol"], order_id=order["order_id"], side=order["side"],
+                price=order["price"], quantity=order["quantity"],
+                execution_type=ExecutionType.TRADE, status=OrderStatus.FILLED,
+                order_type="LIMIT",
+            )
 
     def _build_order_book(self, symbol: str, mid_price: float, timestamp: float) -> OrderBook:
         half_spread = mid_price * self.spread_bps / 10000.0 / 2.0

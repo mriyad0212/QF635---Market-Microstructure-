@@ -65,6 +65,8 @@ class Strategy:
         self.last_signal: dict[str, int] = {}
         self.has_pending_order: dict[str, bool] = {}
         self.last_log_time: dict[str, float] = {}
+        self.last_best_bid: dict[str, float] = {}
+        self.last_best_ask: dict[str, float] = {}
 
     def set_trading_engine(self, trading_engine) -> None:
         self.trading_engine = trading_engine
@@ -78,6 +80,8 @@ class Strategy:
         book = venue_order_book.get_book()
         symbol = book.contract_name
         mid_price = (book.get_best_bid() + book.get_best_ask()) / 2.0
+        self.last_best_bid[symbol] = book.get_best_bid()
+        self.last_best_ask[symbol] = book.get_best_ask()
 
         if symbol not in self.mid_prices:
             self.mid_prices[symbol] = deque(maxlen=self.long_window)
@@ -169,9 +173,19 @@ class Strategy:
             current_position, target_position,
         )
 
+        # Post GTX (post-only maker) limit at best bid for BUY or best ask for SELL.
+        # Risk management exits (MDD halt, SL, emergency flatten) use market orders
+        # at the engine level — this path covers only signal-driven entries.
+        limit_price = (
+            self.last_best_bid.get(symbol, mid_price)
+            if side == Side.BUY
+            else self.last_best_ask.get(symbol, mid_price)
+        )
+
         self.has_pending_order[symbol] = True
-        order_sent = self.trading_engine.place_market_order(
+        order_sent = self.trading_engine.place_limit_order(
             symbol=symbol, side=side, quantity=quantity,
+            price=limit_price, post_only=True,
         )
         if not order_sent:
             self.has_pending_order[symbol] = False

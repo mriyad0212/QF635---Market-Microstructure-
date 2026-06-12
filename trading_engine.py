@@ -78,6 +78,10 @@ class TradingEngine:
         self.strategy_analytics: dict = {}
         self._local_order_id: int = 0
 
+        # Pending limit orders: order_id_str → {symbol, side, price, quantity}
+        self._pending_limit_orders: dict[str, dict] = {}
+        self._last_limit_check_time: float = 0.0
+
         self._poll_thread_started = False
         self._exit_monitor_started = False
 
@@ -135,6 +139,7 @@ class TradingEngine:
                     )
                     venue_book = VenueOrderBook("Binance", book)
                     self.on_orderbook(venue_book)
+                    self._check_pending_limit_fills()
             except Exception:
                 logging.exception("[TradingEngine] Error in poll thread")
             time.sleep(interval)
@@ -267,8 +272,14 @@ class TradingEngine:
 
         if not order_sent:
             self._record_rejected_order(symbol, side, quantity, price, "LIMIT")
+            return False
 
-        return order_sent
+        # Track for fill polling (no WebSocket execution stream — poll via REST)
+        order_id_str = str(self.order_manager.last_order_id)
+        self._pending_limit_orders[order_id_str] = dict(
+            symbol=symbol, side=side, price=price, quantity=quantity,
+        )
+        return True
 
     # ── Kill switch + exit monitor ────────────────────────────────────────────
 
@@ -306,6 +317,76 @@ class TradingEngine:
                     "[TradingEngine] Exit program requested from dashboard. Terminating.")
                 os._exit(0)
             time.sleep(1)
+
+    def _check_pending_limit_fills(self) -> None:
+        """Poll Binance for fills on resting limit orders. Rate-limited to 500ms intervals."""
+        if not self._pending_limit_orders:
+            return
+        now = time.time()
+        if now - self._last_limit_check_time < 0.5:
+            return
+        self._last_limit_check_time = now
+
+        for order_id_str in list(self._pending_limit_orders.keys()):
+            meta = self._pending_limit_orders[order_id_str]
+            try:
+                result = self.gw.query_order(int(order_id_str))
+            except Exception as e:
+                logging.warning("[TradingEngine] query_order(%s) error: %s", order_id_str, e)
+                continue
+
+            if not result.success:
+                continue
+
+            if result.status == "FILLED":
+                fill_price = (float(result.avg_price)
+                              if result.avg_price not in ("", "0") else meta["price"])
+                fill_qty = (float(result.executed_qty)
+                            if result.executed_qty not in ("", "0") else meta["quantity"])
+                del self._pending_limit_orders[order_id_str]
+                order_event = OrderEvent(
+                    contract_name=meta["symbol"],
+                    order_id=order_id_str,
+                    execution_type=ExecutionType.TRADE,
+                    status=OrderStatus.FILLED,
+                )
+                order_event.side = meta["side"]
+                order_event.last_filled_price = fill_price
+                order_event.last_filled_quantity = fill_qty
+                self.on_execution(order_event)
+
+            elif result.status in ("CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH"):
+                del self._pending_limit_orders[order_id_str]
+                order_event = OrderEvent(
+                    contract_name=meta["symbol"],
+                    order_id=order_id_str,
+                    execution_type=ExecutionType.CANCELED,
+                    status=OrderStatus.CANCELED,
+                )
+                order_event.side = meta["side"]
+                order_event.last_filled_price = 0.0
+                order_event.last_filled_quantity = 0.0
+                self.on_execution(order_event)
+
+    def cancel_all_pending_limit_orders(self) -> None:
+        """Cancel all tracked resting limit orders. Used during graceful shutdown."""
+        for order_id_str in list(self._pending_limit_orders.keys()):
+            meta = self._pending_limit_orders.pop(order_id_str)
+            try:
+                self.gw.cancel_order(int(order_id_str))
+                logging.info("[TradingEngine] Cancelled limit order %s", order_id_str)
+            except Exception as e:
+                logging.error("[TradingEngine] Failed to cancel %s: %s", order_id_str, e)
+            order_event = OrderEvent(
+                contract_name=meta["symbol"],
+                order_id=order_id_str,
+                execution_type=ExecutionType.CANCELED,
+                status=OrderStatus.CANCELED,
+            )
+            order_event.side = meta["side"]
+            order_event.last_filled_price = 0.0
+            order_event.last_filled_quantity = 0.0
+            self.on_execution(order_event)
 
     # ── Getters (called by strategy) ──────────────────────────────────────────
 

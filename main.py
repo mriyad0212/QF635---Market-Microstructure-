@@ -10,6 +10,7 @@ from execution   import ExecutionGateway
 from strategy          import Strategy
 from trading_engine    import TradingEngine
 from order_manager     import LiveOrderManager
+from backtest.common.interface_order import Side
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)-5.5s] %(message)s",
@@ -85,4 +86,31 @@ if __name__ == "__main__":
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        logging.info("Stopped.")
+        logging.info("[main] Ctrl+C — graceful shutdown...")
+
+        # Step 1: Cancel any pending entry limit orders (not yet filled)
+        engine.cancel_all_pending_limit_orders()
+
+        # Step 2: Flatten any open position at market (risk management action —
+        # use order_mgr directly to bypass the circuit breaker check)
+        position = engine.get_position(SYMBOL)
+        if abs(position) > 1e-9:
+            flatten_side = Side.SELL if position > 0 else Side.BUY
+            qty = abs(position)
+            logging.info("[main] Flattening %.6f %s at market...", qty, SYMBOL)
+            if order_mgr.place_market_order(SYMBOL, flatten_side, qty):
+                time.sleep(0.3)
+                result = gw.query_order(order_mgr.last_order_id)
+                fill_price = (float(result.avg_price)
+                              if result.success and result.avg_price not in ("", "0") else 0.0)
+                if fill_price:
+                    logging.info("[main] Flattened @ %.2f", fill_price)
+                else:
+                    logging.warning("[main] Flatten order placed but fill not confirmed — "
+                                    "check Binance!")
+            else:
+                logging.error("[main] FAILED to flatten — MANUAL ACTION REQUIRED on Binance!")
+        else:
+            logging.info("[main] No open position.")
+
+        logging.info("[main] Session ended.")
