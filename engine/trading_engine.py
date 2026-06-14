@@ -29,16 +29,19 @@ from typing import TYPE_CHECKING
 from backtest.common.interface_book import OrderBook, PriceLevel, VenueOrderBook
 from backtest.common.interface_order import ExecutionType, OrderEvent, OrderStatus, Side
 from backtest.common.interface_trade import AggTrade
-from dashboard_store import DashboardStore
-from order_manager import OrderManager
-from position_manager import PositionManager
-from risk_manager import RiskManager
+from monitoring.dashboard_store import DashboardStore
+from analytics.latency import LatencyMonitor
+from analytics.market_impact import liquidation_cost
+from analytics.markout import MarkoutMonitor, coerce_event_seconds
+from engine.order_manager import OrderManager
+from risk.position_manager import PositionManager
+from risk.risk_manager import RiskLimits, RiskManager
 
 if TYPE_CHECKING:
     from market_data import MarketDataFeed
     from execution import ExecutionGateway
 
-_STATE_DIR = Path(__file__).resolve().parent / "state"
+_STATE_DIR = Path(__file__).resolve().parents[1] / "state"
 
 
 class TradingEngine:
@@ -56,6 +59,14 @@ class TradingEngine:
         kill_switch_file: str | Path | None = None,
         exit_program_file: str | Path | None = None,
         circuit_breaker_pct: float = 0.0,
+        risk_limits: RiskLimits | None = None,
+        periods_per_year: float | None = None,
+        risk_sample_interval: float = 0.0,
+        publish_min_interval: float = 0.25,
+        max_feed_age_seconds: float = 0.0,
+        feed_clock=time.time,
+        maker_fee_bps: float = 0.0,
+        taker_fee_bps: float = 0.0,
     ) -> None:
         self.feed = feed
         self.gw = gw
@@ -65,7 +76,14 @@ class TradingEngine:
         self.poll_interval_ms = poll_interval_ms
 
         self.position_manager = PositionManager(initial_capital=initial_capital)
-        self.risk_manager = RiskManager()
+        # Fold the legacy drawdown circuit breaker into the unified risk limits.
+        limits = risk_limits or RiskLimits()
+        if circuit_breaker_pct > 0.0 and limits.max_drawdown_pct is None:
+            limits.max_drawdown_pct = circuit_breaker_pct
+        self.risk_manager = RiskManager(
+            limits=limits, periods_per_year=periods_per_year,
+            sample_interval_seconds=risk_sample_interval,
+        )
         self.dashboard_store = DashboardStore(
             dashboard_file or _STATE_DIR / "dashboard_state.json"
         )
@@ -76,14 +94,47 @@ class TradingEngine:
         self.order_history: list[dict] = []
         self.order_history_by_id: dict[str, dict] = {}
         self.strategy_analytics: dict = {}
+        # Per-symbol analytics so a multi-symbol quoter shows every instrument
+        # (the flat dict above is kept for the generic single-symbol card).
+        self.symbol_analytics: dict[str, dict] = {}
         self._local_order_id: int = 0
 
         # Pending limit orders: order_id_str → {symbol, side, price, quantity}
         self._pending_limit_orders: dict[str, dict] = {}
         self._last_limit_check_time: float = 0.0
+        # Resting market-making quotes per symbol: symbol → [order_id_str, ...]
+        self._resting_quotes: dict[str, list[str]] = {}
+        # Tick-to-decision latency + throughput (surfaced on the dashboard).
+        self.latency = LatencyMonitor()
+        # Fill-quality (markout) monitor + last event time per symbol.
+        self.markout = MarkoutMonitor()
+        self._last_event_ts: dict[str, float] = {}
+        # Latest book per symbol — used to price liquidation/market impact.
+        self.last_book: dict = {}
+        # Feed-health watchdog: a frozen/dead feed pulls resting quotes so we
+        # never sit on stale prices and get picked off (0 disables).
+        self.max_feed_age_seconds = max_feed_age_seconds
+        self._feed_clock = feed_clock
+        self._last_orderbook_time: float | None = None
+        self._feed_stale: bool = False
+
+        # Coalesce dashboard writes: the hot path marks state dirty; the file is
+        # written at most every `publish_min_interval` seconds (or on force).
+        self._publish_min_interval = publish_min_interval
+        self._last_publish_time: float = 0.0
+        self._dashboard_dirty: bool = False
 
         self._poll_thread_started = False
         self._exit_monitor_started = False
+        # Cached halt flag — recomputed once per update_risk() rather than on every
+        # order placement (check_limits ran several times per requote before this).
+        self._halt_active: bool = False
+        # Maker/taker fees in bps (0 = fee-free, byte-identical to before).
+        self.maker_fee_bps = maker_fee_bps
+        self.taker_fee_bps = taker_fee_bps
+        # When set, per-order publishes are coalesced into one (used during a
+        # requote so the quote-speed timer measures routing, not dashboard I/O).
+        self._suppress_publish = False
 
         self.update_risk()
 
@@ -142,14 +193,35 @@ class TradingEngine:
                     self._check_pending_limit_fills()
             except Exception:
                 logging.exception("[TradingEngine] Error in poll thread")
+            # Housekeeping in its own guard so a transient publish/watchdog error
+            # can never kill the (sole) poll thread and freeze the dashboard.
+            try:
+                # Watchdog: if the feed returned no book (disconnect) for too long,
+                # this fires even though on_orderbook never ran — and pulls quotes.
+                self._check_feed_staleness()
+                # Flush state coalesced away by the publish throttle, so the
+                # dashboard never gets stuck on stale data when activity is quiet.
+                if self._dashboard_dirty:
+                    self.publish_dashboard_state()
+            except Exception:
+                logging.exception("[TradingEngine] Error in poll-loop housekeeping")
             time.sleep(interval)
 
     # ── Event handlers ────────────────────────────────────────────────────────
 
     def on_orderbook(self, venue_order_book: VenueOrderBook) -> None:
+        self.latency.mark_event()
+        self._check_feed_staleness()              # pull quotes if we resumed after a gap
+        self._last_orderbook_time = self._feed_clock()
         book = venue_order_book.get_book()
-        self._mark_to_market_from_book(book)
-        self.strategy.on_orderbook(venue_order_book)
+        self.last_book[book.contract_name] = book
+        event_ts = coerce_event_seconds(book.timestamp)
+        self._last_event_ts[book.contract_name] = event_ts
+        self.markout.on_mid(book.contract_name,
+                            0.5 * (book.get_best_bid() + book.get_best_ask()), event_ts)
+        with self.latency.timer("tick_to_decision"):
+            self._mark_to_market_from_book(book)
+            self.strategy.on_orderbook(venue_order_book)
 
     def on_agg_trade(self, trade: AggTrade) -> None:
         self.strategy.on_agg_trade(trade)
@@ -157,6 +229,7 @@ class TradingEngine:
     def on_execution(self, order_event: OrderEvent) -> None:
         logging.info("[TradingEngine] on_execution | %s", order_event)
         self._record_order_event(order_event)
+        self._forget_quote(order_event.order_id, order_event.status.name)
 
         if order_event.execution_type == ExecutionType.TRADE:
             self.position_manager.on_fill(
@@ -164,6 +237,13 @@ class TradingEngine:
                 side=order_event.side,
                 price=order_event.last_filled_price,
                 quantity=order_event.last_filled_quantity,
+                fee=self._fill_fee(order_event),
+            )
+            self.markout.record_fill(
+                order_event.contract_name,
+                order_event.side == Side.BUY,
+                order_event.last_filled_price,
+                self._last_event_ts.get(order_event.contract_name, 0.0),
             )
             self.update_risk()
 
@@ -204,32 +284,63 @@ class TradingEngine:
             self._record_rejected_order(symbol, side, quantity, 0.0, "MARKET")
             return False
 
-        # Query fill — market orders fill immediately; brief wait for Binance processing
-        time.sleep(0.2)
-        result = self.gw.query_order(self.order_manager.last_order_id)
+        # Query the fill. A market order normally fills within ~200ms, but a slow
+        # or partial venue response must NOT be collapsed into a phantom CANCELED
+        # with zero quantity — that would leave PositionManager out of sync with
+        # the real exchange position. So we poll briefly (up to ~1s) and book
+        # whatever actually executed (executed_qty), treating any non-zero fill as
+        # a real TRADE rather than discarding a partial.
+        last_order_id = self.order_manager.last_order_id
+        fill_price = 0.0
+        fill_qty = 0.0
+        status_str = "no_response"
+        deadline = time.time() + 1.0
+        while time.time() < deadline:
+            time.sleep(0.1)
+            result = self.gw.query_order(last_order_id)
+            if not result.success:
+                status_str = f"query_failed: {result.error_msg}"
+                continue
+            status_str = result.status
+            executed = (float(result.executed_qty)
+                        if result.executed_qty not in ("", "0") else 0.0)
+            avg = (float(result.avg_price)
+                   if result.avg_price not in ("", "0") else 0.0)
+            if executed > 0.0:
+                fill_qty = executed
+                fill_price = avg or fill_price
+            if result.status == "FILLED":
+                fill_qty = executed or quantity
+                break
+            # PARTIALLY_FILLED / NEW: keep polling for the remainder until the
+            # deadline, but we have already captured what filled so far.
 
-        if result.success and result.status == "FILLED":
-            fill_price = (float(result.avg_price)
-                          if result.avg_price not in ("", "0") else 0.0)
-            fill_qty = (float(result.executed_qty)
-                        if result.executed_qty not in ("", "0") else quantity)
+        if fill_qty > 0.0:
+            # Book exactly what executed. We stop polling at the deadline and
+            # treat the order as done (FILLED is terminal so the strategy can
+            # re-target the remainder next tick if it still needs to).
+            if fill_qty < quantity:
+                logging.warning("[TradingEngine] market order %s partial fill | "
+                                "%.6f of %.6f filled (status=%s)",
+                                last_order_id, fill_qty, quantity, status_str)
             order_event = OrderEvent(
                 contract_name=symbol,
-                order_id=str(result.order_id),
+                order_id=str(last_order_id),
                 execution_type=ExecutionType.TRADE,
                 status=OrderStatus.FILLED,
             )
             order_event.side = side
             order_event.last_filled_price = fill_price
             order_event.last_filled_quantity = fill_qty
+            order_event.order_type = "MARKET"   # taker fill
         else:
-            # Query failed or unexpected status — clear the pending flag in strategy
-            status_str = result.status if result.success else f"query_failed: {result.error_msg}"
-            logging.warning("[TradingEngine] market order %s status=%s",
-                            self.order_manager.last_order_id, status_str)
+            # Nothing executed (query kept failing or order never filled) — emit a
+            # CANCELED so the strategy clears its pending flag and can retry.
+            logging.warning("[TradingEngine] market order %s not filled | status=%s",
+                            last_order_id, status_str)
             order_event = OrderEvent(
                 contract_name=symbol,
-                order_id=str(self.order_manager.last_order_id),
+                order_id=str(last_order_id),
                 execution_type=ExecutionType.CANCELED,
                 status=OrderStatus.CANCELED,
             )
@@ -281,12 +392,142 @@ class TradingEngine:
         )
         return True
 
+    # ── Two-sided quote management (market maker) ─────────────────────────────
+
+    def replace_quotes(self, symbol: str, quotes: list[tuple[Side, float, float]]) -> bool:
+        """Atomically refresh the resting quotes for a symbol (cancel + place).
+
+        ``quotes`` is a list of ``(side, price, size)`` post-only orders. Returns
+        True if at least one new quote rested. If trading is halted, all resting
+        quotes are pulled and nothing is placed.
+        """
+        symbol = symbol.upper()
+        if self.is_kill_switch_active() or self._is_circuit_breaker_active():
+            self.cancel_quotes(symbol)
+            return False
+
+        # Time the full requote (cancel + place) — this is the "quoting speed"
+        # the desk watches: how long to refresh a two-sided quote. Per-order
+        # publishes are suppressed so the timer measures routing, not disk I/O.
+        new_ids: list[str] = []
+        self._suppress_publish = True
+        try:
+            with self.latency.timer("quote_submit"):
+                self.cancel_quotes(symbol)
+                for side, price, size in quotes:
+                    if size <= 0:
+                        continue
+                    if self.place_limit_order(symbol=symbol, side=side, price=price,
+                                              quantity=size, post_only=True):
+                        new_ids.append(str(self.order_manager.last_order_id))
+        finally:
+            self._suppress_publish = False
+
+        if new_ids:
+            self._resting_quotes[symbol] = new_ids
+        self.publish_dashboard_state()   # one publish for the whole requote
+        return bool(new_ids)
+
+    def cancel_quotes(self, symbol: str) -> None:
+        symbol = symbol.upper()
+        for order_id in self._resting_quotes.pop(symbol, []):
+            self._cancel_quote(order_id)
+
+    def _fill_fee(self, order_event: OrderEvent) -> float:
+        """Fee for a fill: maker rate for a resting LIMIT, taker for a MARKET.
+        Negative maker bps model a rebate. Returns exactly 0 when the relevant
+        rate is 0 (fee-free path stays byte-identical even on a bad price)."""
+        is_maker = getattr(order_event, "order_type", None) == "LIMIT"
+        fee_bps = self.maker_fee_bps if is_maker else self.taker_fee_bps
+        if fee_bps == 0.0:
+            return 0.0
+        notional = abs(order_event.last_filled_price * order_event.last_filled_quantity)
+        return notional * fee_bps / 10_000.0
+
+    def has_resting_quotes(self, symbol: str) -> bool:
+        return bool(self._resting_quotes.get(symbol.upper()))
+
+    def resting_quote_count(self, symbol: str) -> int:
+        return len(self._resting_quotes.get(symbol.upper(), []))
+
+    def liquidation_snapshot(self) -> dict:
+        """Cost to flatten current inventory at market *right now* by walking the
+        book — what it would cost to stop quoting and go to the sidelines."""
+        by_symbol: dict[str, dict] = {}
+        total_cost = 0.0
+        for symbol, book in self.last_book.items():
+            position = self.position_manager.get_position(symbol)
+            if abs(position) < 1e-12 or not book.bids or not book.asks:
+                continue
+            mid = 0.5 * (book.get_best_bid() + book.get_best_ask())
+            bids = [(lvl.price, lvl.size) for lvl in book.bids]
+            asks = [(lvl.price, lvl.size) for lvl in book.asks]
+            lc = liquidation_cost(position, mid, bids, asks, self.taker_fee_bps)
+            by_symbol[symbol] = lc
+            total_cost += lc["total_cost"]
+        return {"by_symbol": by_symbol, "total_cost": total_cost}
+
+    # ── Feed health watchdog ──────────────────────────────────────────────────
+
+    def feed_age_seconds(self) -> float:
+        if self._last_orderbook_time is None:
+            return 0.0
+        return max(0.0, self._feed_clock() - self._last_orderbook_time)
+
+    def is_feed_stale(self) -> bool:
+        if self.max_feed_age_seconds <= 0.0 or self._last_orderbook_time is None:
+            return False
+        return self.feed_age_seconds() > self.max_feed_age_seconds
+
+    def _check_feed_staleness(self) -> bool:
+        """Pull resting quotes when the feed goes stale; log the transition once."""
+        stale = self.is_feed_stale()
+        if stale and not self._feed_stale:
+            logging.warning(
+                "[TradingEngine] FEED STALE | age=%.1fs > %.1fs — pulling quotes",
+                self.feed_age_seconds(), self.max_feed_age_seconds)
+            for symbol in list(self._resting_quotes):
+                self.cancel_quotes(symbol)
+            self._feed_stale = True
+        elif not stale and self._feed_stale:
+            logging.info("[TradingEngine] feed recovered | age=%.1fs", self.feed_age_seconds())
+            self._feed_stale = False
+        return stale
+
+    def _cancel_quote(self, order_id: str) -> None:
+        # Fire-and-forget cancel; the REST fill poll reconciles the terminal
+        # status (CANCELED, or FILLED if it filled during the cancel race), so a
+        # fill is never lost even though we stop treating it as an active quote.
+        try:
+            self.order_manager.cancel_order(order_id)
+        except Exception:
+            logging.exception("[TradingEngine] cancel quote %s failed", order_id)
+
+    def _forget_quote(self, order_id: str, status_name: str) -> None:
+        if status_name not in ("FILLED", "CANCELED", "EXPIRED", "REJECTED",
+                               "FAILED", "EXPIRED_IN_MATCH"):
+            return
+        for ids in self._resting_quotes.values():
+            if order_id in ids:
+                ids.remove(order_id)
+
     # ── Kill switch + exit monitor ────────────────────────────────────────────
 
     def _is_circuit_breaker_active(self) -> bool:
+        # Any critical risk-limit breach (leverage, exposure, drawdown, daily
+        # loss, ...) halts new orders — not just the legacy drawdown threshold.
+        # Uses the flag cached by update_risk() (current as of the tick) so we do
+        # not re-run check_limits on every order placement.
+        if self._halt_active:
+            return True
         if self.circuit_breaker_pct <= 0.0:
             return False
         return abs(self.risk_manager.get_max_drawdown_pct()) >= self.circuit_breaker_pct
+
+    def is_trading_halted(self) -> bool:
+        """True if new orders are blocked (kill switch or a critical risk breach).
+        Strategies check this to stand down instead of churning the requote path."""
+        return self.is_kill_switch_active() or self._is_circuit_breaker_active()
 
     def is_kill_switch_active(self) -> bool:
         try:
@@ -353,6 +594,7 @@ class TradingEngine:
                 order_event.side = meta["side"]
                 order_event.last_filled_price = fill_price
                 order_event.last_filled_quantity = fill_qty
+                order_event.order_type = "LIMIT"   # resting GTX → maker fill
                 self.on_execution(order_event)
 
             elif result.status in ("CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH"):
@@ -387,6 +629,8 @@ class TradingEngine:
             order_event.last_filled_price = 0.0
             order_event.last_filled_quantity = 0.0
             self.on_execution(order_event)
+        # Force the final canceled/flat state past the publish throttle.
+        self.publish_dashboard_state(force=True)
 
     # ── Getters (called by strategy) ──────────────────────────────────────────
 
@@ -412,6 +656,9 @@ class TradingEngine:
 
     def update_strategy_analytics(self, analytics: dict) -> None:
         self.strategy_analytics.update(analytics)
+        symbol = analytics.get("symbol")
+        if symbol:
+            self.symbol_analytics[symbol] = dict(analytics)
         self.publish_dashboard_state()
 
     def set_strategy_analytics(self, name: str, value) -> None:
@@ -427,10 +674,33 @@ class TradingEngine:
     def update_risk(self) -> float:
         equity = self.position_manager.get_equity()
         self.risk_manager.on_equity_update(equity)
+        self.risk_manager.on_positions_update(
+            self.position_manager.get_positions_snapshot(), equity)
+        self.risk_manager.on_turnover_update(
+            self.position_manager.get_total_traded_volume(),
+            self.position_manager.get_trade_count(),
+            total_fees=self.position_manager.get_total_fees())
+        # Evaluate the (potentially expensive) limit checks once per cycle.
+        self._halt_active = self.risk_manager.is_halt_required()
         self.publish_dashboard_state()
         return equity
 
-    def publish_dashboard_state(self) -> None:
+    def publish_dashboard_state(self, force: bool = False) -> None:
+        # During a requote we defer publishing so the quote-speed timer reflects
+        # order routing, not dashboard serialization; one publish follows after.
+        if self._suppress_publish and not force:
+            self._dashboard_dirty = True
+            return
+        # Coalesce writes: the hot path may call this many times per tick, but we
+        # only serialize + write JSON (and recompute the expensive risk snapshot)
+        # at most every `publish_min_interval` seconds unless forced.
+        self._dashboard_dirty = True
+        now = time.time()
+        if not force and (now - self._last_publish_time) < self._publish_min_interval:
+            return
+        self._last_publish_time = now
+        self._dashboard_dirty = False
+
         self.dashboard_store.publish(
             summary={
                 "initial_capital":      self.position_manager.initial_capital,
@@ -445,10 +715,18 @@ class TradingEngine:
                 "equity_curve":            self.risk_manager.get_equity_curve()[-1000:],
                 "circuit_breaker_active":  self._is_circuit_breaker_active(),
                 "circuit_breaker_pct":     self.circuit_breaker_pct,
+                "feed_age_seconds":        self.feed_age_seconds(),
+                "feed_stale":              self._feed_stale,
+                "max_feed_age_seconds":    self.max_feed_age_seconds,
             },
             positions=self.position_manager.get_positions_snapshot(),
             orders=self.get_order_history(),
             analytics=self.strategy_analytics,
+            symbol_analytics=self.symbol_analytics,
+            risk=self.risk_manager.get_risk_snapshot(),
+            latency=self.latency.snapshot(),
+            markout=self.markout.snapshot(),
+            liquidation=self.liquidation_snapshot(),
         )
 
     # ── Internal helpers ──────────────────────────────────────────────────────

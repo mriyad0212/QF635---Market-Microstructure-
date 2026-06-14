@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 
 from backtest.common.interface_order import Side
-from order_manager import OrderManager
+from engine.order_manager import OrderManager
 from backtest.simulated_gateway import SimulatedGateway
 
 
@@ -24,6 +24,8 @@ class SimulatorOrderManager(OrderManager):
         self.gateway: SimulatedGateway = gateway
         self.max_order_notional: float | None = max_order_notional
         self.last_rejection: dict | None = None
+        # Mirrors the live order manager so the quote-replacement path is shared.
+        self.last_order_id = None
 
     def place_limit_order(
         self,
@@ -40,9 +42,18 @@ class SimulatorOrderManager(OrderManager):
         ):
             return False
 
-        return self.gateway.place_limit_order(
+        sent = self.gateway.place_limit_order(
             symbol=symbol, side=side, price=price, quantity=quantity, post_only=post_only,
         )
+        if sent:
+            self.last_order_id = getattr(self.gateway, "last_order_id", None)
+        return sent
+
+    def cancel_order(self, order_id) -> bool:
+        cancel = getattr(self.gateway, "cancel_limit_order", None)
+        if cancel is None:
+            return False
+        return bool(cancel(order_id))
 
     def place_market_order(self, symbol: str, side: Side, quantity: float) -> bool:
         self.last_rejection = None
@@ -65,7 +76,10 @@ class SimulatorOrderManager(OrderManager):
         ):
             return False
 
-        return self.gateway.place_market_order(symbol=symbol, side=side, quantity=quantity)
+        sent = self.gateway.place_market_order(symbol=symbol, side=side, quantity=quantity)
+        if sent:
+            self.last_order_id = getattr(self.gateway, "last_order_id", None)
+        return sent
 
     def get_last_rejection(self) -> dict | None:
         return self.last_rejection

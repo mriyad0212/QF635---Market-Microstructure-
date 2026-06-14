@@ -1,0 +1,12 @@
+dash>=2.17
+numpy>=1.24,<2.0; python_version >= "3.11"
+numpy>=1.21,<1.22; python_version < "3.11"
+pandas>=2.0,<3.0; python_version >= "3.11"
+pandas>=1.4,<2.0; python_version < "3.11"
+plotly>=5.6,<7.0
+matplotlib>=3.6
+python-dotenv>=1.0
+requests>=2.31
+pypdf>=6.0
+maturin>=1.5
+pytest>=7.0

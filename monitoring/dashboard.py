@@ -1,21 +1,32 @@
+from __future__ import annotations
+
 import json
 import os
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+# Allow `python monitoring/dashboard.py` from the repo root: put the project root
+# on the path so the first-party packages (engine, monitoring) resolve.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dash import Dash, dcc, html
 from dash.dependencies import Input, Output
 import pandas as pd
 import plotly.graph_objects as go
 
+from engine.logging_config import get_log_file, read_recent_jsonl, setup_logging
 
-STATE_DIR = Path(__file__).resolve().parent / "state"
+
+STATE_DIR = Path(__file__).resolve().parents[1] / "state"
 DASHBOARD_FILE = STATE_DIR / "dashboard_state.json"
 KILL_SWITCH_FILE = STATE_DIR / "kill_switch_state.json"
 EXIT_PROGRAM_FILE = STATE_DIR / "exit_program_state.json"
+LOG_FILE = get_log_file()
 UPDATE_INTERVAL_MS = 1000
 STALE_AFTER_SECONDS = 5
+LOG_ROWS = 30
 
 last_seen_timestamp = None
 last_change_time = time.time()
@@ -207,6 +218,7 @@ app.layout = html.Div(
         html.Div(
             style={"maxWidth": "1500px", "margin": "0 auto"},
             children=[
+                html.Div(id="risk-breach-banner", style={"display": "none"}),
                 html.Div(
                     style={
                         "display": "flex",
@@ -350,6 +362,67 @@ app.layout = html.Div(
                         "marginBottom": "16px",
                     },
                     children=[
+                        html.Div(
+                            style={"display": "flex", "justifyContent": "space-between",
+                                   "alignItems": "baseline", "marginBottom": "10px"},
+                            children=[
+                                html.H2("Risk & Exposure",
+                                        style={"fontSize": "18px", "margin": "0"}),
+                                html.Div(id="risk-as-of",
+                                         style={"color": TEXT_MUTED, "fontSize": "12px"}),
+                            ],
+                        ),
+                        html.Div(id="risk-metrics"),
+                        html.H3("Risk-Limit Utilization",
+                                style={"fontSize": "13px", "color": TEXT_MUTED,
+                                       "margin": "16px 0 8px 0", "textTransform": "uppercase",
+                                       "letterSpacing": "0.04em"}),
+                        html.Div(id="risk-limit-gauges"),
+                        html.H3("Latency / Throughput",
+                                style={"fontSize": "13px", "color": TEXT_MUTED,
+                                       "margin": "16px 0 8px 0", "textTransform": "uppercase",
+                                       "letterSpacing": "0.04em"}),
+                        html.Div(id="latency-row"),
+                    ],
+                ),
+                html.Div(
+                    style={
+                        "backgroundColor": PANEL_COLOR,
+                        "border": f"1px solid {GRID_COLOR}",
+                        "borderRadius": "8px",
+                        "padding": "14px",
+                        "marginBottom": "16px",
+                    },
+                    children=[
+                        html.H2("Quoting & Inventory",
+                                style={"fontSize": "18px", "margin": "0 0 10px 0"}),
+                        html.Div(id="quoting-detail"),
+                        html.H3("Inventory by Symbol",
+                                style={"fontSize": "13px", "color": TEXT_MUTED,
+                                       "margin": "16px 0 8px 0", "textTransform": "uppercase",
+                                       "letterSpacing": "0.04em"}),
+                        html.Div(id="inventory-rows"),
+                        html.H3("Fill Quality — Markout (adverse selection)",
+                                style={"fontSize": "13px", "color": TEXT_MUTED,
+                                       "margin": "16px 0 8px 0", "textTransform": "uppercase",
+                                       "letterSpacing": "0.04em"}),
+                        html.Div(id="markout-row"),
+                        html.H3("Cost to Flatten Now — market impact",
+                                style={"fontSize": "13px", "color": TEXT_MUTED,
+                                       "margin": "16px 0 8px 0", "textTransform": "uppercase",
+                                       "letterSpacing": "0.04em"}),
+                        html.Div(id="liquidation-row"),
+                    ],
+                ),
+                html.Div(
+                    style={
+                        "backgroundColor": PANEL_COLOR,
+                        "border": f"1px solid {GRID_COLOR}",
+                        "borderRadius": "8px",
+                        "padding": "14px",
+                        "marginBottom": "16px",
+                    },
+                    children=[
                         html.H2(
                             "Live Positions",
                             style={"fontSize": "18px", "margin": "0 0 10px 0"},
@@ -367,6 +440,7 @@ app.layout = html.Div(
                         "border": f"1px solid {GRID_COLOR}",
                         "borderRadius": "8px",
                         "padding": "14px",
+                        "marginBottom": "16px",
                     },
                     children=[
                         html.H2(
@@ -378,6 +452,21 @@ app.layout = html.Div(
                             config={"displayModeBar": False},
                             style={"height": "420px"},
                         ),
+                    ],
+                ),
+                html.Div(
+                    style={
+                        "backgroundColor": PANEL_COLOR,
+                        "border": f"1px solid {GRID_COLOR}",
+                        "borderRadius": "8px",
+                        "padding": "14px",
+                    },
+                    children=[
+                        html.H2(
+                            "Structured Logs",
+                            style={"fontSize": "18px", "margin": "0 0 10px 0"},
+                        ),
+                        html.Div(id="logs-panel"),
                     ],
                 ),
                 dcc.Interval(
@@ -412,6 +501,7 @@ app.layout = html.Div(
         Output("strategy-analytics", "children"),
         Output("positions-table", "figure"),
         Output("orders-table", "figure"),
+        Output("logs-panel", "children"),
 
         Output("equity-container", "style"),
         Output("total-pnl-container", "style"),
@@ -494,6 +584,7 @@ def update_dashboard(_):
     analytics_card = build_analytics_card(analytics)
     positions_table = build_positions_table(positions)
     orders_table = build_orders_table(orders)
+    logs_panel = build_logs_panel(read_recent_jsonl(LOG_FILE, limit=LOG_ROWS))
 
     return (
         f"Last update: {current_timestamp}",
@@ -515,6 +606,7 @@ def update_dashboard(_):
         analytics_card,
         positions_table,
         orders_table,
+        logs_panel,
 
         get_equity_card_style(),
         get_neutral_card_style(),
@@ -785,6 +877,40 @@ def build_orders_table(orders: list):
     return fig
 
 
+def build_logs_panel(log_rows: list[dict]):
+    if not log_rows:
+        return html.Div(
+            "No structured logs yet",
+            style={"color": TEXT_MUTED, "fontSize": "14px", "paddingTop": "8px"},
+        )
+
+    rows = []
+    for row in reversed(log_rows[-LOG_ROWS:]):
+        level = row.get("level", "-")
+        rows.append(
+            html.Div(
+                style={
+                    "display": "grid",
+                    "gridTemplateColumns": "185px 72px 1fr",
+                    "gap": "12px",
+                    "padding": "7px 0",
+                    "borderBottom": f"1px solid {GRID_COLOR}",
+                    "fontFamily": "SFMono-Regular, Consolas, monospace",
+                    "fontSize": "12px",
+                },
+                children=[
+                    html.Div(str(row.get("ts", "-"))[:23], style={"color": TEXT_MUTED}),
+                    html.Div(level, style={"color": status_color(level)}),
+                    html.Div(
+                        str(row.get("message", "")),
+                        style={"color": TEXT_MAIN, "overflowWrap": "anywhere"},
+                    ),
+                ],
+            )
+        )
+    return rows
+
+
 def mtm_color(position, entry_price, mark_price):
     try:
         position = float(position)
@@ -846,10 +972,342 @@ def side_color(value):
 def status_color(value):
     if value in ["FILLED", "PARTIALLY_FILLED"]:
         return POSITIVE
-    if value in ["CANCELED", "FAILED", "EXPIRED", "REJECTED"]:
+    if value in ["INFO"]:
+        return EQUITY_ACCENT
+    if value in ["WARNING", "WARN"]:
+        return "#FBBF24"
+    if value in ["ERROR", "CRITICAL", "CANCELED", "FAILED", "EXPIRED", "REJECTED"]:
         return NEGATIVE
     return TEXT_MAIN
 
 
+# ── Risk & Exposure + Quoting panels (their own callback) ─────────────────────
+
+LIMIT_LABELS = {
+    "gross_leverage": "Gross Leverage",
+    "gross_notional": "Gross Notional",
+    "net_notional": "Net Notional",
+    "max_drawdown_pct": "Max Drawdown",
+    "daily_loss": "Daily Loss",
+}
+
+
+@app.callback(
+    [
+        Output("risk-metrics", "children"),
+        Output("risk-limit-gauges", "children"),
+        Output("risk-breach-banner", "children"),
+        Output("risk-breach-banner", "style"),
+        Output("risk-as-of", "children"),
+        Output("quoting-detail", "children"),
+        Output("inventory-rows", "children"),
+        Output("markout-row", "children"),
+        Output("liquidation-row", "children"),
+        Output("latency-row", "children"),
+    ],
+    Input("interval-trigger", "n_intervals"),
+)
+def update_risk_panels(_):
+    state = load_state()
+    risk = state.get("risk", {}) or {}
+    analytics = state.get("analytics", {}) or {}
+    symbol_analytics = state.get("symbol_analytics", {}) or {}
+    latency = state.get("latency", {}) or {}
+    markout = state.get("markout", {}) or {}
+    liquidation = state.get("liquidation", {}) or {}
+    summary = state.get("summary", {}) or {}
+
+    banner_children, banner_style = build_breach_banner(risk)
+    as_of = (
+        f"{int(risk.get('n_return_obs', 0))} return obs · "
+        f"{int(risk.get('var_confidence', 0.95) * 100)}% VaR"
+    )
+    return (
+        build_risk_metric_cards(risk),
+        build_limit_gauges(risk),
+        banner_children,
+        banner_style,
+        as_of,
+        build_quoting_detail(symbol_analytics, analytics),
+        build_inventory_rows(risk),
+        build_markout_row(markout),
+        build_liquidation_row(liquidation),
+        build_latency_row(latency, summary),
+    )
+
+
+def build_liquidation_row(liquidation: dict):
+    by_symbol = (liquidation or {}).get("by_symbol", {})
+    if not by_symbol:
+        return html.Div("Flat — no inventory to clear.",
+                        style={"color": POSITIVE, "fontSize": "13px"})
+    total = float((liquidation or {}).get("total_cost", 0.0))
+    tiles = [_risk_tile("Cost to Go Flat", format_money(total),
+                        NEGATIVE if total > 0 else TEXT_MAIN)]
+    for symbol in sorted(by_symbol):
+        cell = by_symbol[symbol]
+        label = symbol + ("" if cell.get("fully_fillable", True) else " ⚠thin")
+        tiles.append(_risk_tile(
+            label,
+            f"{cell.get('impact_bps', 0.0):.2f} bps · {format_money(cell.get('total_cost', 0.0))}",
+            NEGATIVE if cell.get("total_cost", 0.0) > 0 else TEXT_MAIN))
+    return html.Div(tiles, style={"display": "flex", "flexWrap": "wrap"})
+
+
+def build_markout_row(markout: dict):
+    by_horizon = (markout or {}).get("by_horizon", {})
+    fills = int((markout or {}).get("fills_recorded", 0))
+    if not by_horizon:
+        return html.Div("No fills scored yet",
+                        style={"color": TEXT_MUTED, "fontSize": "13px"})
+    tiles = []
+    for label in (markout.get("horizons") or sorted(by_horizon)):
+        cell = by_horizon.get(label, {})
+        mean = float(cell.get("mean_bps", 0.0))
+        # Positive markout = favourable fill; negative = adverse selection.
+        color = POSITIVE if mean >= 0 else NEGATIVE
+        tiles.append(_risk_tile(f"Markout {label}",
+                                f"{mean:+.3f} bps  (n={int(cell.get('count', 0))})", color))
+    tiles.append(_risk_tile("Fills Scored", f"{fills:,}"))
+    return html.Div(tiles, style={"display": "flex", "flexWrap": "wrap"})
+
+
+def build_latency_row(latency: dict, summary: dict | None = None):
+    summary = summary or {}
+    feed_age = summary.get("feed_age_seconds", 0.0)
+    feed_stale = bool(summary.get("feed_stale", False))
+    feed_color = NEGATIVE if feed_stale else POSITIVE
+    if not latency or not latency.get("stages"):
+        # Even before latency samples land, the feed-health tile is useful.
+        return html.Div([_risk_tile("Feed Age", f"{feed_age:,.1f} s", feed_color)],
+                        style={"display": "flex", "flexWrap": "wrap"})
+    decision = latency.get("stages", {}).get("tick_to_decision", {})
+    quote = latency.get("stages", {}).get("quote_submit", {})
+    tiles = [
+        _risk_tile("Tick→Decision p50", f"{decision.get('p50_us', 0.0):,.1f} µs"),
+        _risk_tile("Tick→Decision p99", f"{decision.get('p99_us', 0.0):,.1f} µs"),
+        _risk_tile("Quote Speed p50", f"{quote.get('p50_us', 0.0):,.1f} µs"),
+        _risk_tile("Quote Speed p99", f"{quote.get('p99_us', 0.0):,.1f} µs"),
+        _risk_tile("Quotes Sent", f"{int(quote.get('count', 0)):,}"),
+        _risk_tile("Throughput", f"{latency.get('throughput_per_s', 0.0):,.0f} tk/s"),
+        _risk_tile("Ticks Processed", f"{int(latency.get('events', 0)):,}"),
+        _risk_tile("Feed Age", f"{feed_age:,.1f} s" + ("  STALE" if feed_stale else ""),
+                   feed_color),
+    ]
+    return html.Div(tiles, style={"display": "flex", "flexWrap": "wrap"})
+
+
+def _risk_tile(label, value_str, color=TEXT_MAIN):
+    return html.Div(
+        style={
+            "flex": "1", "minWidth": "135px", "backgroundColor": HEADER_COLOR,
+            "borderRadius": "8px", "padding": "10px 12px", "margin": "4px",
+        },
+        children=[
+            html.Div(label, style={
+                "color": TEXT_MUTED, "fontSize": "10px",
+                "textTransform": "uppercase", "letterSpacing": "0.04em",
+            }),
+            html.Div(value_str, style={
+                "color": color, "fontSize": "18px", "fontWeight": "700", "marginTop": "4px",
+            }),
+        ],
+    )
+
+
+def _kv_row(key, value, value_color=TEXT_MAIN):
+    return html.Div(
+        style={
+            "display": "flex", "justifyContent": "space-between", "gap": "14px",
+            "padding": "7px 0", "borderBottom": f"1px solid {GRID_COLOR}",
+        },
+        children=[
+            html.Div(str(key), style={
+                "color": TEXT_MUTED, "fontSize": "12px", "textTransform": "uppercase",
+            }),
+            html.Div(str(value), style={
+                "color": value_color, "fontSize": "14px", "fontWeight": "700",
+                "textAlign": "right", "overflowWrap": "anywhere",
+            }),
+        ],
+    )
+
+
+def build_risk_metric_cards(risk: dict):
+    if not risk:
+        return html.Div("No risk data yet",
+                        style={"color": TEXT_MUTED, "fontSize": "14px"})
+    g = risk.get
+    loss_color = lambda v: NEGATIVE if v else TEXT_MAIN
+    tiles = [
+        _risk_tile("Sharpe (ann.)", f"{g('sharpe', 0.0):.2f}", signal_color(g('sharpe', 0.0))),
+        _risk_tile("Sortino (ann.)", f"{g('sortino', 0.0):.2f}", signal_color(g('sortino', 0.0))),
+        _risk_tile("Realized Vol (ann.)", format_pct(g('realized_vol', 0.0))),
+        _risk_tile("Hit Rate", format_pct(g('hit_rate', 0.0))),
+        _risk_tile("Session PnL", format_money(g('session_pnl', 0.0)), signal_color(g('session_pnl', 0.0))),
+        _risk_tile("VaR 95%", format_money(g('var_95', 0.0)), loss_color(g('var_95', 0.0))),
+        _risk_tile("CVaR 95%", format_money(g('cvar_95', 0.0)), loss_color(g('cvar_95', 0.0))),
+        _risk_tile("Gross Notional", format_money(g('gross_notional', 0.0))),
+        _risk_tile("Net Notional", format_money(g('net_notional', 0.0)), signal_color(g('net_notional', 0.0))),
+        _risk_tile("Gross Leverage", f"{g('gross_leverage', 0.0):.2f}x"),
+        _risk_tile("Net Leverage", f"{g('net_leverage', 0.0):+.2f}x", signal_color(g('net_leverage', 0.0))),
+        _risk_tile("Turnover", format_money(g('turnover', 0.0))),
+        _risk_tile("Fees Paid", format_money(g('total_fees', 0.0)),
+                   NEGATIVE if g('total_fees', 0.0) else TEXT_MAIN),
+        _risk_tile("# Trades", str(int(g('n_trades', 0)))),
+        _risk_tile("Largest Position", format_money(g('largest_position_notional', 0.0))),
+        _risk_tile("Open Positions", str(int(g('open_positions', 0)))),
+    ]
+    return html.Div(tiles, style={"display": "flex", "flexWrap": "wrap"})
+
+
+def build_limit_gauges(risk: dict):
+    util = (risk or {}).get("limit_utilization", {})
+    if not util:
+        return html.Div("No risk limits configured",
+                        style={"color": TEXT_MUTED, "fontSize": "13px"})
+    rows = []
+    for key, frac in util.items():
+        try:
+            frac = float(frac)
+        except Exception:
+            continue
+        width_pct = max(0.0, min(frac, 1.0)) * 100.0
+        color = POSITIVE if frac < 0.7 else ("#FBBF24" if frac < 1.0 else NEGATIVE)
+        rows.append(html.Div(
+            style={"margin": "8px 0"},
+            children=[
+                html.Div(
+                    style={"display": "flex", "justifyContent": "space-between", "fontSize": "12px"},
+                    children=[
+                        html.Span(LIMIT_LABELS.get(key, key), style={"color": TEXT_MUTED}),
+                        html.Span(f"{frac * 100:.0f}%", style={"color": color, "fontWeight": "700"}),
+                    ],
+                ),
+                html.Div(
+                    style={"backgroundColor": HEADER_COLOR, "borderRadius": "4px",
+                           "height": "8px", "marginTop": "3px", "overflow": "hidden"},
+                    children=[html.Div(style={"width": f"{width_pct}%",
+                                              "backgroundColor": color, "height": "8px"})],
+                ),
+            ],
+        ))
+    return rows
+
+
+def build_breach_banner(risk: dict):
+    breaches = (risk or {}).get("breaches", [])
+    if not breaches:
+        return "", {"display": "none"}
+    worst = (risk or {}).get("worst_severity", "warning")
+    is_critical = worst == "critical"
+    bg = NEGATIVE if is_critical else "#FBBF24"
+    items = "  |  ".join(
+        f"{b.get('name')}={float(b.get('value', 0)):.4g} > {float(b.get('limit', 0)):.4g}"
+        for b in breaches
+    )
+    prefix = "RISK HALT — TRADING SUSPENDED — " if is_critical else "RISK WARNING — "
+    style = {
+        "display": "block", "backgroundColor": bg, "color": "#0B0F19",
+        "fontWeight": "800", "padding": "10px 14px", "borderRadius": "8px",
+        "marginBottom": "12px", "fontSize": "14px",
+        "animation": "flash 1s infinite" if is_critical else "none",
+    }
+    return prefix + items, style
+
+
+def build_quoting_detail(symbol_analytics: dict, analytics: dict):
+    # Prefer the per-symbol view (every instrument at once); fall back to the
+    # flat single-symbol detail for non-quoting strategies.
+    quoting = {s: a for s, a in (symbol_analytics or {}).items()
+               if isinstance(a, dict) and "reservation_price" in a}
+    if quoting:
+        return _quoting_table(quoting)
+    if analytics and "reservation_price" in analytics:
+        return _quoting_table({analytics.get("symbol", "-"): analytics})
+    return html.Div(
+        "Active strategy is not quoting (run the inventory_market_maker to populate this panel).",
+        style={"color": TEXT_MUTED, "fontSize": "13px"},
+    )
+
+
+def _quoting_table(quoting: dict):
+    """One row per symbol: fair value, reservation, live bid/ask, spread, skew, inventory."""
+    columns = "1.0fr 1.1fr 1.1fr 1.2fr 1.2fr 0.9fr 0.9fr 0.9fr 0.8fr"
+    header = html.Div(
+        style={"display": "grid", "gridTemplateColumns": columns, "gap": "6px",
+               "padding": "6px 0", "borderBottom": f"1px solid {GRID_COLOR}",
+               "fontSize": "10px", "color": TEXT_MUTED, "textTransform": "uppercase"},
+        children=[html.Div("Symbol"), html.Div("Fair", style={"textAlign": "right"}),
+                  html.Div("Reserv.", style={"textAlign": "right"}),
+                  html.Div("Bid ×sz", style={"textAlign": "right"}),
+                  html.Div("Ask ×sz", style={"textAlign": "right"}),
+                  html.Div("½Spd bps", style={"textAlign": "right"}),
+                  html.Div("Skew bps", style={"textAlign": "right"}),
+                  html.Div("Inv", style={"textAlign": "right"}),
+                  html.Div("Uptime", style={"textAlign": "right"})],
+    )
+    rows = [header]
+    for symbol in sorted(quoting):
+        a = quoting[symbol].get
+        skew = a("skew_bps", 0.0)
+        inv = a("inventory", 0.0)
+        cell = {"textAlign": "right", "fontSize": "12px"}
+        rows.append(html.Div(
+            style={"display": "grid", "gridTemplateColumns": columns, "gap": "6px",
+                   "padding": "7px 0", "borderBottom": f"1px solid {GRID_COLOR}"},
+            children=[
+                html.Div(symbol, style={"color": TEXT_MAIN, "fontWeight": "700", "fontSize": "12px"}),
+                html.Div(format_table_number(a("fair_value", 0.0)), style=cell),
+                html.Div(format_table_number(a("reservation_price", 0.0)), style=cell),
+                html.Div(f"{format_table_number(a('quote_bid', 0.0))} ×{format_position(a('quote_bid_size', 0.0))}",
+                         style={**cell, "color": POSITIVE}),
+                html.Div(f"{format_table_number(a('quote_ask', 0.0))} ×{format_position(a('quote_ask_size', 0.0))}",
+                         style={**cell, "color": NEGATIVE}),
+                html.Div(f"{a('half_spread_bps', 0.0):.2f}", style=cell),
+                html.Div(f"{skew:+.2f}", style={**cell, "color": signal_color(-skew)}),
+                html.Div(format_position(inv), style={**cell, "color": signal_color(inv)}),
+                html.Div(f"{a('quote_uptime_pct', 0.0) * 100:.0f}%", style=cell),
+            ],
+        ))
+    return html.Div(rows)
+
+
+def build_inventory_rows(risk: dict):
+    inventory = (risk or {}).get("inventory", {})
+    notionals = (risk or {}).get("position_notional", {})
+    if not inventory:
+        return html.Div("No open inventory",
+                        style={"color": TEXT_MUTED, "fontSize": "13px"})
+    rows = [
+        html.Div(
+            style={"display": "grid", "gridTemplateColumns": "1fr 1fr 1fr",
+                   "padding": "6px 0", "borderBottom": f"1px solid {GRID_COLOR}",
+                   "fontSize": "11px", "color": TEXT_MUTED, "textTransform": "uppercase"},
+            children=[html.Div("Symbol"),
+                      html.Div("Position", style={"textAlign": "right"}),
+                      html.Div("Notional", style={"textAlign": "right"})],
+        )
+    ]
+    for symbol in sorted(inventory):
+        position = inventory[symbol]
+        notional = notionals.get(symbol, 0.0)
+        rows.append(html.Div(
+            style={"display": "grid", "gridTemplateColumns": "1fr 1fr 1fr",
+                   "padding": "7px 0", "borderBottom": f"1px solid {GRID_COLOR}",
+                   "fontSize": "13px"},
+            children=[
+                html.Div(symbol, style={"color": TEXT_MAIN, "fontWeight": "700"}),
+                html.Div(format_position(position),
+                         style={"color": signal_color(position), "fontWeight": "700",
+                                "textAlign": "right"}),
+                html.Div(format_money(notional),
+                         style={"color": signal_color(notional), "textAlign": "right"}),
+            ],
+        ))
+    return rows
+
+
 if __name__ == "__main__":
-    app.run(debug=False, port=8052)
+    setup_logging(os.getenv("LOG_LEVEL", "INFO"))
+    app.run(debug=False, host="0.0.0.0", port=int(os.getenv("PORT", "8052")))

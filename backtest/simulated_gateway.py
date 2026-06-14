@@ -12,18 +12,20 @@ This class exposes the same callback shape that a live trading engine expects:
 
 Market data is replayed from a price DataFrame. Market orders are filled
 immediately. GTX (post-only) limit orders rest in a queue and are checked each
-bar: buy fills when ask ≤ limit_price; sell fills when bid ≥ limit_price.
+bar under one of two fill models (BacktestConfig.fill_model):
 
-Fill condition for a GTX maker order posted at best bid/ask:
-    buy at P = mid_t - half_spread  →  fills when  ask_t+N ≤ P
-                                     →  i.e.        mid_t+N ≤ mid_t - spread
-This requires price to reverse by ≥ 1 spread width — correctly conservative for
-maker fills in a trend-following context.
+  "cross" (conservative, default): a resting buy at P fills only when best ask <= P
+    (sell when best bid >= P), i.e. the market trades a full spread through the
+    quote. This is a worst case that overstates adverse selection.
+  "touch" (realistic, used for the headline results): a resting buy fills when the
+    mid reaches P (sell when the mid reaches P), i.e. the order at the front of the
+    queue is hit. This lets the maker capture the spread it quotes.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime
 
 import pandas as pd
@@ -41,11 +43,25 @@ class SimulatedGateway:
         symbols: list[str],
         exchange_name: str = "SIM",
         spread_bps: float = 2.0,
+        depth_levels: int = 5,
+        base_depth: float = 100.0,
+        synthetic_imbalance: bool = True,
+        imbalance_alpha: float = 0.30,
+        imbalance_scale_bps: float = 1.5,
+        fill_model: str = "cross",
     ) -> None:
         self.market_data: pd.DataFrame = market_data
         self.symbols: list[str] = [symbol.upper() for symbol in symbols]
         self.exchange_name: str = exchange_name
         self.spread_bps: float = spread_bps
+        self.depth_levels: int = depth_levels
+        self.base_depth: float = base_depth
+        self.synthetic_imbalance: bool = synthetic_imbalance
+        self.imbalance_alpha: float = imbalance_alpha
+        self.imbalance_scale_bps: float = imbalance_scale_bps
+        # "cross" = conservative full-spread cross; "touch" = realistic mid-reaches-
+        # quote (front-of-queue) maker fill. See BacktestConfig.fill_model.
+        self.fill_model: str = fill_model
 
         self.orderbook_callbacks = []
         self.agg_trade_callbacks = []
@@ -56,6 +72,10 @@ class SimulatedGateway:
         self.current_bar_index: int = -1
         self.current_time = None
         self.next_order_id: int = 1
+        # Set after each placement so callers can track/cancel the resting order.
+        self.last_order_id: str | None = None
+        self.last_mid: dict[str, float] = {}
+        self.imbalance_state: dict[str, float] = {}
 
     def register_orderbook_callback(self, callback) -> None:
         self.orderbook_callbacks.append(callback)
@@ -78,10 +98,12 @@ class SimulatedGateway:
 
             for symbol in self.symbols:
                 mid_price = float(row[symbol])
+                synthetic_imbalance = self._update_synthetic_imbalance(symbol, mid_price)
                 book = self._build_order_book(
                     symbol=symbol,
                     mid_price=mid_price,
                     timestamp=float(self.current_bar_index),
+                    imbalance=synthetic_imbalance,
                 )
                 self.order_books[symbol] = book
                 venue_order_book = VenueOrderBook(self.exchange_name, book)
@@ -104,6 +126,19 @@ class SimulatedGateway:
 
         logging.info("[SimulatedGateway] replay finished")
 
+    def step_for_test(self, symbol: str, mid_price: float) -> None:
+        """Advance one synthetic book update without running a full replay."""
+        symbol = symbol.upper()
+        self.current_bar_index += 1
+        synthetic_imbalance = self._update_synthetic_imbalance(symbol, mid_price)
+        self.order_books[symbol] = self._build_order_book(
+            symbol=symbol,
+            mid_price=mid_price,
+            timestamp=float(self.current_bar_index),
+            imbalance=synthetic_imbalance,
+        )
+        self._check_resting_orders(symbol)
+
     def get_order_book(self, symbol: str) -> OrderBook:
         symbol = symbol.upper()
         if symbol not in self.order_books:
@@ -117,6 +152,7 @@ class SimulatedGateway:
         fill_price = book.get_best_ask() if side == Side.BUY else book.get_best_bid()
 
         order_id = self._next_order_id()
+        self.last_order_id = order_id
         self._emit_order_event(
             symbol=symbol, order_id=order_id, side=side,
             price=0.0, quantity=0.0,
@@ -161,6 +197,7 @@ class SimulatedGateway:
 
         # Resting limit: queue for fill on future bars
         order_id = self._next_order_id()
+        self.last_order_id = order_id
         self._emit_order_event(
             symbol=symbol, order_id=order_id, side=side,
             price=0.0, quantity=0.0,
@@ -200,13 +237,29 @@ class SimulatedGateway:
 
         best_ask = book.get_best_ask()
         best_bid = book.get_best_bid()
+        mid = 0.5 * (best_bid + best_ask)
+
+        if self.fill_model == "touch":
+            # Realistic maker fill: the order is hit when the mid reaches its
+            # quoted price level (we are at the front of the queue). A resting buy
+            # below the mid fills when the mid drops to it; a resting sell above
+            # the mid fills when the mid rises to it. This lets the maker capture
+            # the spread it quotes, instead of only filling on a full-spread cross.
+            def _hit(o) -> bool:
+                if o["side"] == Side.BUY:
+                    return mid <= o["price"]
+                return mid >= o["price"]
+        else:
+            # Conservative full-spread cross (default): the book must trade a whole
+            # spread through the quote before it fills (an adverse, worst-case fill).
+            def _hit(o) -> bool:
+                if o["side"] == Side.BUY:
+                    return best_ask <= o["price"]
+                return best_bid >= o["price"]
 
         filled = [
             o for o in self.resting_orders
-            if o["symbol"] == symbol and (
-                (o["side"] == Side.BUY  and best_ask <= o["price"]) or
-                (o["side"] == Side.SELL and best_bid >= o["price"])
-            )
+            if o["symbol"] == symbol and _hit(o)
         ]
         for order in filled:
             self.resting_orders.remove(order)
@@ -217,16 +270,64 @@ class SimulatedGateway:
                 order_type="LIMIT",
             )
 
-    def _build_order_book(self, symbol: str, mid_price: float, timestamp: float) -> OrderBook:
+    def _update_synthetic_imbalance(self, symbol: str, mid_price: float) -> float:
+        if not self.synthetic_imbalance:
+            self.last_mid[symbol] = mid_price
+            self.imbalance_state[symbol] = 0.0
+            return 0.0
+
+        previous_mid = self.last_mid.get(symbol)
+        self.last_mid[symbol] = mid_price
+        if previous_mid is None or previous_mid <= 0:
+            self.imbalance_state[symbol] = 0.0
+            return 0.0
+
+        return_bps = (mid_price / previous_mid - 1.0) * 10_000.0
+        raw_imbalance = math.tanh(return_bps / max(self.imbalance_scale_bps, 0.01))
+        previous_imbalance = self.imbalance_state.get(symbol, 0.0)
+        imbalance = (
+            self.imbalance_alpha * raw_imbalance
+            + (1.0 - self.imbalance_alpha) * previous_imbalance
+        )
+        imbalance = max(-0.80, min(0.80, imbalance))
+        self.imbalance_state[symbol] = imbalance
+        return imbalance
+
+    def _build_order_book(
+        self,
+        symbol: str,
+        mid_price: float,
+        timestamp: float,
+        imbalance: float = 0.0,
+    ) -> OrderBook:
         half_spread = mid_price * self.spread_bps / 10000.0 / 2.0
-        bid = mid_price - half_spread
-        ask = mid_price + half_spread
+        level_gap = max(half_spread, mid_price * 0.5 / 10000.0)
+        depth_levels = max(1, self.depth_levels)
+
+        bids = []
+        asks = []
+        for level in range(depth_levels):
+            decay = 1.0 / (1.0 + level)
+            bid_size = self.base_depth * (1.0 + imbalance) * decay
+            ask_size = self.base_depth * (1.0 - imbalance) * decay
+            bids.append(
+                PriceLevel(
+                    price=mid_price - half_spread - level * level_gap,
+                    size=max(bid_size, 1e-9),
+                )
+            )
+            asks.append(
+                PriceLevel(
+                    price=mid_price + half_spread + level * level_gap,
+                    size=max(ask_size, 1e-9),
+                )
+            )
 
         return OrderBook(
             timestamp=timestamp,
             contract_name=symbol,
-            bids=[PriceLevel(price=bid, size=100.0)],
-            asks=[PriceLevel(price=ask, size=100.0)],
+            bids=bids,
+            asks=asks,
         )
 
     def _emit_order_event(self, symbol, order_id, side, price, quantity,

@@ -7,6 +7,7 @@ callers pass in normalized fill fields and mark prices from market data.
 """
 
 import logging
+import math
 
 from backtest.common.interface_order import Side
 
@@ -22,10 +23,39 @@ class PositionManager:
         self.unrealized_pnl = {}
         self.total_realized_pnl = 0.0
         self.total_unrealized_pnl = 0.0
+        # Activity tracking for the risk monitor (turnover = notional traded).
+        self.traded_notional = 0.0
+        self.trade_count = 0
+        # Cumulative trading fees paid (already deducted from realized PnL).
+        self.total_fees = 0.0
 
-    def on_fill(self, symbol: str, side: Side, price: float, quantity: float) -> float:
+    def on_fill(self, symbol: str, side: Side, price: float, quantity: float,
+                fee: float = 0.0) -> float:
         symbol = symbol.upper()
         self._ensure_symbol(symbol)
+
+        # A degenerate fill is a no-op, not a crash. A zero-quantity fill on a
+        # flat book would otherwise route to _increase_position and divide by
+        # abs(new_position) == 0; a NaN/Inf price or size would poison the
+        # average and PnL. Real venues never emit a zero-quantity TRADE, so this
+        # is purely defensive (mirrors the isfinite fee guard below).
+        price = float(price)
+        quantity = float(quantity)
+        if (not math.isfinite(price) or price <= 0.0
+                or not math.isfinite(quantity) or quantity <= 0.0):
+            return 0.0
+
+        self.traded_notional += abs(price * quantity)
+        self.trade_count += 1
+
+        # Trading fees are a realized cost on every fill (a negative fee is a
+        # maker rebate). Default 0.0 keeps fee-free callers byte-identical. The
+        # isfinite guard stops a glitched (NaN/Inf) fee from poisoning PnL — NaN
+        # is truthy, so a bare `if fee:` would let it through.
+        if fee and math.isfinite(fee):
+            self.realized_pnl[symbol] -= fee
+            self.total_realized_pnl -= fee
+            self.total_fees += fee
 
         old_position = self.position[symbol]
         old_average_price = self.average_entry_price[symbol]
@@ -140,6 +170,38 @@ class PositionManager:
         symbol_pnl = self.realized_pnl[symbol] + self.unrealized_pnl[symbol]
 
         return position_value + symbol_pnl
+
+    def get_gross_notional(self) -> float:
+        """Sum of |position| * mark across symbols — total capital at work."""
+        return sum(
+            abs(self.position[symbol]) * self._mark_or_entry(symbol)
+            for symbol in self.position
+        )
+
+    def get_net_notional(self) -> float:
+        """Signed sum of position * mark — directional exposure."""
+        return sum(
+            self.position[symbol] * self._mark_or_entry(symbol)
+            for symbol in self.position
+        )
+
+    def get_total_traded_volume(self) -> float:
+        """Cumulative notional traded (turnover)."""
+        return self.traded_notional
+
+    def get_total_fees(self) -> float:
+        """Cumulative trading fees paid (already netted out of realized PnL)."""
+        return self.total_fees
+
+    def get_trade_count(self) -> int:
+        return self.trade_count
+
+    def get_inventory_snapshot(self) -> dict[str, float]:
+        return {symbol: self.position[symbol] for symbol in sorted(self.position)}
+
+    def _mark_or_entry(self, symbol: str) -> float:
+        """Mark price if we have one, else fall back to average entry."""
+        return self.mark_price[symbol] or self.average_entry_price[symbol]
 
     def get_positions_snapshot(self) -> list[dict]:
         snapshots = []

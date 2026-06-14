@@ -29,6 +29,10 @@ class OrderManager:
     def place_market_order(self, symbol: str, side: Side, quantity: float) -> bool:
         raise NotImplementedError
 
+    def cancel_order(self, order_id) -> bool:
+        """Cancel a resting order by id. Used by the quote-replacement path."""
+        raise NotImplementedError
+
 
 class LiveOrderManager(OrderManager):
 
@@ -106,6 +110,18 @@ class LiveOrderManager(OrderManager):
             symbol, side.name, quantity, result.order_id,
         )
         return True
+
+    def cancel_order(self, order_id) -> bool:
+        try:
+            result = self.gateway.cancel_order(int(order_id))
+        except Exception as exc:
+            logging.warning("[LiveOrderManager] cancel_order(%s) raised: %s", order_id, exc)
+            return False
+        # gateway.cancel_order may return a result object or a bare bool/None.
+        success = getattr(result, "success", result)
+        if not success:
+            logging.warning("[LiveOrderManager] cancel_order(%s) failed", order_id)
+        return bool(success)
 
     def get_last_rejection(self) -> dict | None:
         return self.last_rejection

@@ -1,0 +1,26 @@
+services:
+  dashboard:
+    build: .
+    command: python monitoring/dashboard.py
+    environment:
+      PORT: "8052"
+      QF635_LOG_FILE: /app/state/logs/qf635.jsonl
+    ports:
+      - "8052:8052"
+    volumes:
+      - ./state:/app/state
+    depends_on:
+      - simulator
+
+  simulator:
+    build: .
+    command: >
+      python main.py --mode demo
+      --symbols BTCUSDT,ETHUSDT,SOLUSDT
+      --strategy inventory_market_maker
+      --quantity 0.01
+      --interval-seconds 1.0
+    environment:
+      QF635_LOG_FILE: /app/state/logs/qf635.jsonl
+    volumes:
+      - ./state:/app/state

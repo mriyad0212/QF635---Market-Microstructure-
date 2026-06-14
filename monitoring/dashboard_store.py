@@ -5,6 +5,8 @@ The trading engine writes the latest state. The dashboard reads the file on a
 timer. This keeps the strategy and UI loosely coupled.
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import os
@@ -25,6 +27,11 @@ class DashboardStore:
         positions: list[dict],
         orders: list[dict] | None = None,
         analytics: dict | None = None,
+        risk: dict | None = None,
+        latency: dict | None = None,
+        markout: dict | None = None,
+        symbol_analytics: dict | None = None,
+        liquidation: dict | None = None,
     ) -> None:
         payload = {
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -32,6 +39,11 @@ class DashboardStore:
             "positions": positions,
             "orders": orders or [],
             "analytics": analytics or {},
+            "symbol_analytics": symbol_analytics or {},
+            "risk": risk or {},
+            "latency": latency or {},
+            "markout": markout or {},
+            "liquidation": liquidation or {},
         }
 
         temp_path = self.file_path.with_suffix(

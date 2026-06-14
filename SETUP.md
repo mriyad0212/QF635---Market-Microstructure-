@@ -4,12 +4,12 @@
 
 | Tool | Version | Download |
 |------|---------|----------|
-| Python | 3.11 or newer | https://python.org |
+| Python | 3.9 or newer | https://python.org |
 | Rust | latest stable | https://rustup.rs |
 
 Verify after installing:
 ```bash
-python --version   # 3.11+
+python --version   # 3.9+ (code targets 3.9; the Docker image uses 3.11)
 rustc --version    # 1.70+
 cargo --version
 ```
@@ -44,7 +44,7 @@ source .venv/bin/activate
 ## 3. Install Python dependencies
 
 ```bash
-pip install maturin python-dotenv
+pip install -r requirements.txt
 ```
 
 ---
@@ -95,9 +95,29 @@ Get testnet keys from: https://testnet.binancefuture.com
 
 ## 6. Run the application
 
+For the local presentation demo with no exchange keys:
+
 ```bash
-python main.py
+docker compose up --build
 ```
+
+Then open:
+
+```text
+http://localhost:8052
+```
+
+The Docker demo runs a BTC/ETH/SOL live price simulator and the dashboard in
+separate containers, sharing `./state` for dashboard snapshots and structured
+logs.
+
+For live Binance Futures testnet trading:
+
+```bash
+python main.py --mode live
+```
+
+(Use `python main.py --mode demo` for the random local simulator with no API keys.)
 
 You should see:
 ```
@@ -120,7 +140,7 @@ Whenever a `.rs` file is edited, recompile before running:
 cd market_data && python -m maturin develop && cd ..
 ```
 
-Python files (`main.py`, `strategy/`) can be edited and run directly — no recompile needed.
+Python files (`main.py`, `strategies/`, `engine/`, `risk/`, ...) can be edited and run directly, no recompile needed.
 
 ---
 
