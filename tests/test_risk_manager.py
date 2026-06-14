@@ -128,3 +128,13 @@ def test_sample_interval_gates_returns():
     assert len(rm.returns) <= 3
     # Annualization auto-derives from the 1s sampling interval.
     assert rm.periods_per_year > 1_000_000
+
+
+def test_pct_drawdown_breaker_trips_on_worst_percentage_leg():
+    # A 60% drawdown (100->40) followed by recovery and a small-% but larger-$ dip
+    # (1000->930). The percentage circuit breaker must trip on the real 60% leg.
+    rm = RiskManager(limits=RiskLimits(max_drawdown_pct=0.50))
+    feed_equity(rm, [100.0, 40.0, 1000.0, 930.0])
+    assert round(rm.max_drawdown_pct, 6) == -0.60
+    assert round(rm.max_drawdown, 6) == -70.0
+    assert rm.is_halt_required()

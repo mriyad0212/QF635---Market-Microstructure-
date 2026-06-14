@@ -82,7 +82,7 @@ See [SETUP.md](SETUP.md) to get the environment running.
 │   ├── latency_benchmark.py       Tick-to-decision latency benchmark (p50/p99/throughput)
 │   └── fetch_market_data.py       Downloads ~3 months (default 92d) Binance 1m OHLCV+volume + optional 1s slice (--hf-days)
 ├── standards/            Normalized trading field/policy names
-└── tests/                Unit + property tests (111)
+└── tests/                Unit + property tests (115)
 ```
 
 ---
@@ -99,10 +99,10 @@ See [SETUP.md](SETUP.md) to get the environment running.
 ### Live Trading Engine
 | Component | Status | Notes |
 |---|---|---|
-| `trading_engine.py` | Done | Feed→callback bridge; limit fill polling every 500ms; `cancel_all_pending_limit_orders()` |
-| `order_manager.py` | Done | Notional limit guard; GTX/GTC TIF selection; `last_order_id` for fill queries |
-| `position_manager.py` | Done | Long/short position, avg entry, realized PnL, MTM, gross/net notional, turnover |
-| `risk_manager.py` | Done | Live risk engine: exposure, leverage, VaR/CVaR, Sharpe/Sortino, vol, limits + halt |
+| `engine/trading_engine.py` | Done | Feed→callback bridge; limit fill polling every 500ms; `cancel_all_pending_limit_orders()` |
+| `engine/order_manager.py` | Done | Notional limit guard; GTX/GTC TIF selection; `last_order_id` for fill queries |
+| `risk/position_manager.py` | Done | Long/short position, avg entry, realized PnL, MTM, gross/net notional, turnover |
+| `risk/risk_manager.py` | Done | Live risk engine: exposure, leverage, VaR/CVaR, Sharpe/Sortino, vol, limits + halt |
 | `monitoring/dashboard.py` | Done | Real-time PnL, equity, **Risk & Exposure panel**, limit gauges, breach banner, **Quoting & Inventory panel**, orders, logs; kill switch + exit buttons |
 | Dashboard publishing | Done | Coalesced/throttled writes (`publish_min_interval` + dirty flag) keep the hot path fast |
 | Circuit breaker | Done | Drawdown threshold **plus** any critical risk-limit breach (leverage/exposure/daily loss) halts orders |
@@ -127,7 +127,7 @@ See [SETUP.md](SETUP.md) to get the environment running.
 | `SimulatedGateway` | Done | Market fills + GTX resting limit queue; per-bar price-cross fill check; `cancel_limit_order()` |
 | `BacktestTradingEngine` | Done | Same callback interface as live engine; circuit breaker included |
 | Performance report | Done | Sharpe, max drawdown, IC + hit rate (5 horizons), fill table |
-| Data download | Done | `download_data.py` fetches from Binance public API, saves CSV |
+| Data download | Done | `tools/fetch_market_data.py` fetches ~3 months of 1m OHLCV (+ optional 1s slice) from Binance public API, saves CSV |
 | White's Reality Check | Done | `analytics/reality_check.py` wired into the backtest CLI and the report (data-snooping-adjusted p-value) |
 | Live VaR / CVaR | Done | `analytics/metrics.py` historical + parametric VaR and CVaR wired into the live risk monitor |
 | Fee accounting | Done | Explicit maker/taker fee deduction (results-table Fees column), net of 2/5 bps |
@@ -240,7 +240,7 @@ diagnostics, so tweaks do not require a second hand-coded signal implementation.
 
 ## Inventory-Aware Market Making
 
-`quoting.py` implements an Avellaneda-Stoikov quoter, the pricing engine a market-making
+`strategies/quoting.py` implements an Avellaneda-Stoikov quoter, the pricing engine a market-making
 desk uses to decide *where* and *how big* to quote on every tick. It runs in **relative
 (return) space**, so a single configuration behaves identically across BTC (~$100k),
 ETH (~$3.5k) and SOL (~$160):
@@ -261,7 +261,7 @@ the fair value, reservation price, live bid/ask, half-spread, skew, and inventor
 
 ## Live Risk Monitoring
 
-`risk_manager.py` is the real-time risk view a desk keeps on a second monitor. On every
+`risk/risk_manager.py` is the real-time risk view a desk keeps on a second monitor. On every
 update it derives, from the equity curve and a position snapshot:
 
 - **P&L / drawdown** — session P&L, current and max drawdown.
@@ -281,7 +281,7 @@ long-running session cannot leak memory.
 
 ## Observability and Demo Mode
 
-The project has a shared structured logging path. `logging_config.py` writes readable console output plus
+The project has a shared structured logging path. `engine/logging_config.py` writes readable console output plus
 rotating JSONL logs to `state/logs/qf635.jsonl`. The dashboard tails that file
 and displays recent events beside PnL, positions, orders, and strategy analytics.
 
@@ -306,15 +306,15 @@ and persist after container shutdown.
 1. **Wire `aggregator` into the live engine** — the `aggregator` Rust module already
    computes `book_imbalance` and `microprice`, but these values are not currently available
    inside `on_orderbook`. The live engine's bridge thread (`_poll_orderbook_forever` in
-   `trading_engine.py`) builds an `OrderBook` from raw bid/ask levels but does not call
+   `engine/trading_engine.py`) builds an `OrderBook` from raw bid/ask levels but does not call
    `aggregator.compute()`. Two options:
    - **Option A (simpler):** compute OBI and microprice directly from the `OrderBook` object
      inside `strategy.on_orderbook` — the raw bid/ask levels are available via
      `book.get_best_bid()`, `book.get_best_ask()`, and the full `bids`/`asks` lists.
-   - **Option B (reuse Rust):** instantiate `Aggregator` in `trading_engine.py`, call
+   - **Option B (reuse Rust):** instantiate `Aggregator` in `engine/trading_engine.py`, call
      `agg.compute(bids, asks, timestamp)` in the poll loop, and pass the resulting
      `MarketState` to the strategy alongside the `VenueOrderBook`.
-   Option A requires no changes to `trading_engine.py` and is sufficient for OBI from
+   Option A requires no changes to `engine/trading_engine.py` and is sufficient for OBI from
    top-of-book. Option B is cleaner if the strategy needs deeper-level aggregation.
 
 2. **Recorded L2 quotes** — `tools/fetch_market_data.py` already pulls ~3 months of real

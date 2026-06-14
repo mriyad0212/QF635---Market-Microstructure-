@@ -2,8 +2,8 @@
 
 This module is the research equivalent of the live trading runner: construct a
 gateway, construct an order manager, attach a strategy, replay market data, and
-return normalized results. Keeping this separate from the CLI mirrors the
-reference gateway/executor design and makes unit tests straightforward.
+return normalized results. Keeping this separate from the CLI keeps the
+gateway/executor concerns clean and makes unit tests straightforward.
 """
 
 from __future__ import annotations

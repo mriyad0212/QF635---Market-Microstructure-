@@ -1,9 +1,9 @@
 """
 Backtest trading engine.
 
-Adapts the course week_08/pair_backtest/trading_engine.py to this project's
-import paths. Takes a SimulatedGateway (callback pattern) rather than the live
-Rust MarketDataFeed (polling pattern).
+Mirrors the live engine's behaviour but takes a SimulatedGateway (callback
+pattern, synchronous replay) rather than the live Rust MarketDataFeed (polling
+pattern), so the same strategy and risk code runs unchanged in the backtest.
 
 Usage:
     engine = TradingEngine(gateway=gateway, strategy=strategy,
@@ -209,6 +209,13 @@ class TradingEngine:
         self._forget_quote(order_event.order_id, order_event.status.name)
 
         if order_event.execution_type == ExecutionType.TRADE:
+            # Resting-order fills are emitted by the gateway at the START of a bar,
+            # before on_orderbook stamps _last_event_ts for that bar. Refresh the
+            # event time from the gateway's current book so the markout horizon is
+            # anchored at the fill bar (not the previous one).
+            _cur = getattr(self.gateway, "order_books", {}).get(order_event.contract_name)
+            if _cur is not None:
+                self._last_event_ts[order_event.contract_name] = coerce_event_seconds(_cur.timestamp)
             self.position_manager.on_fill(
                 symbol=order_event.contract_name,
                 side=order_event.side,
@@ -222,13 +229,17 @@ class TradingEngine:
                 order_event.last_filled_price,
                 self._last_event_ts.get(order_event.contract_name, 0.0),
             )
-            self.update_risk()
-
+            # Sample the equity curve EXACTLY ONCE per fill (a flattening fill marks
+            # to the fill price then samples inside mark_to_market_at_price). Two
+            # update_risk() calls would append a duplicate equity point and a spurious
+            # 0.0 return, biasing vol/VaR/Sharpe downward on the backtest path.
             if self.position_manager.get_position(order_event.contract_name) == 0:
                 self.mark_to_market_at_price(
                     symbol=order_event.contract_name,
                     mtm_price=order_event.last_filled_price,
                 )
+            else:
+                self.update_risk()
 
         self.strategy.on_execution(order_event)
         self.publish_dashboard_state()

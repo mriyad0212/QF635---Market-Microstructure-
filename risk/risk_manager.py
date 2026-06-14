@@ -135,8 +135,13 @@ class RiskManager:
         self.current_drawdown = equity - self.peak_equity
         self.current_drawdown_pct = self._drawdown_pct(self.current_drawdown, self.peak_equity)
 
+        # Track the worst ABSOLUTE and worst PERCENTAGE drawdown INDEPENDENTLY: the
+        # deepest % drawdown can occur at a different (lower) peak than the deepest
+        # $ drawdown, so slaving the % to the $ comparison would understate it and
+        # could let the percentage circuit breaker fail to trip.
         if self.current_drawdown < self.max_drawdown:
             self.max_drawdown = self.current_drawdown
+        if self.current_drawdown_pct < self.max_drawdown_pct:
             self.max_drawdown_pct = self.current_drawdown_pct
 
     def _sample_return(self, equity: float) -> None:

@@ -19,6 +19,14 @@ def test_max_drawdown_monotonic_curve_has_no_drawdown():
     assert metrics.max_drawdown([1.0, 2.0, 3.0])["max_drawdown"] == 0.0
 
 
+def test_max_drawdown_pct_tracks_worst_percentage_not_worst_dollar():
+    # 100->40 is a 60% drawdown; 1000->930 is bigger in dollars (-70) but only 7%.
+    # The % field must report the worst PERCENTAGE leg, the $ field the worst dollar leg.
+    res = metrics.max_drawdown([100.0, 40.0, 1000.0, 930.0])
+    assert round(res["max_drawdown"], 6) == -70.0
+    assert round(res["max_drawdown_pct"], 6) == -0.60
+
+
 def test_calmar_zero_for_drawdown_free_curve():
     # No drawdown → undefined ratio → 0.0 by convention (never divides by zero).
     assert metrics.calmar_ratio([100.0, 101.0, 102.0]) == 0.0

@@ -1,14 +1,15 @@
 """Live trading runner.
 
-This module keeps live exchange concerns out of research code. It mirrors the
-reference design: initialize clients, wire feed/gateway/order-manager/strategy,
-run the engine, and guarantee explicit shutdown behavior.
+This module keeps live exchange concerns out of research code: initialize clients,
+wire feed/gateway/order-manager/strategy, run the engine, and guarantee explicit
+graceful-shutdown behavior on Ctrl+C and SIGTERM.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import signal
 import sys
 import time
 
@@ -65,11 +66,18 @@ def run_live_trading(config: LiveTradingConfig | None = None) -> None:
     )
     engine.start()
 
+    # Route SIGTERM (e.g. `docker stop` / Kubernetes termination) through the same
+    # graceful-shutdown path as Ctrl+C by raising KeyboardInterrupt from the handler,
+    # so a container stop cancels resting orders and flattens the position.
+    def _request_shutdown(signum, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _request_shutdown)
+
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        logging.info("[live] Ctrl+C received; starting graceful shutdown")
+        logging.info("[live] shutdown signal received (Ctrl+C / SIGTERM); flattening")
         flatten_and_shutdown(config.symbol, engine, gateway, order_manager)
 
 

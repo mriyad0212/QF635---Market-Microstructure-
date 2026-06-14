@@ -7,12 +7,12 @@ Architecture:
     Strategy (Python)               ◄── on_orderbook / on_execution callbacks
                                     ──► trading_engine.place_market_order()
 
-Adapted from the course week_07/trading_engine.py. Key differences:
-    - No BinanceFutureGateway; uses MarketDataFeed + ExecutionGateway (Rust modules)
+Design notes:
+    - Uses MarketDataFeed + ExecutionGateway (the Rust modules) for data and orders
     - A background thread polls the Rust feed and fires on_orderbook callbacks
     - Fills are obtained via REST query_order after placement, then a synthetic
       OrderEvent is fired so strategy.on_execution() receives the fill
-    - Kill switch and exit-program monitor copied verbatim from course
+    - A file-backed kill switch and an exit-program monitor provide manual halts
 """
 
 from __future__ import annotations
@@ -245,13 +245,18 @@ class TradingEngine:
                 order_event.last_filled_price,
                 self._last_event_ts.get(order_event.contract_name, 0.0),
             )
-            self.update_risk()
-
+            # Sample the equity curve EXACTLY ONCE per fill. A flattening fill marks
+            # to the fill price first (so the sampled equity is correct), then takes
+            # the single risk sample inside _mark_to_market_at_price; otherwise we
+            # sample directly. Calling update_risk() twice would append a duplicate
+            # equity point and a spurious 0.0 return, biasing vol/VaR/Sharpe.
             if self.position_manager.get_position(order_event.contract_name) == 0:
                 self._mark_to_market_at_price(
                     symbol=order_event.contract_name,
                     mtm_price=order_event.last_filled_price,
                 )
+            else:
+                self.update_risk()
 
         self.publish_dashboard_state()
         self.strategy.on_execution(order_event)
@@ -314,6 +319,16 @@ class TradingEngine:
                 break
             # PARTIALLY_FILLED / NEW: keep polling for the remainder until the
             # deadline, but we have already captured what filled so far.
+
+        if fill_qty > 0.0 and fill_price <= 0.0:
+            # The venue reported a fill quantity but not a usable average price
+            # (e.g. avg_price is the '0' sentinel before it aggregates). Fall back
+            # to the current book price for the side so the fill is BOOKED rather
+            # than silently dropped by PositionManager's price>0 guard (mirrors the
+            # resting-limit fill path's meta-price fallback).
+            book = self.last_book.get(symbol)
+            if book is not None and book.bids and book.asks:
+                fill_price = book.get_best_ask() if side == Side.BUY else book.get_best_bid()
 
         if fill_qty > 0.0:
             # Book exactly what executed. We stop polling at the deadline and
@@ -599,6 +614,27 @@ class TradingEngine:
 
             elif result.status in ("CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH"):
                 del self._pending_limit_orders[order_id_str]
+                # A resting order can be CANCELED after a PARTIAL fill (a normal
+                # requote/cancel race). Book the executed portion first so the
+                # PositionManager stays in sync with the real exchange position,
+                # then emit the CANCELED for bookkeeping. Discarding it would let
+                # our tracked position drift from the exchange.
+                executed = (float(result.executed_qty)
+                            if result.executed_qty not in ("", "0") else 0.0)
+                if executed > 0.0:
+                    fill_price = (float(result.avg_price)
+                                  if result.avg_price not in ("", "0") else meta["price"])
+                    partial = OrderEvent(
+                        contract_name=meta["symbol"],
+                        order_id=order_id_str,
+                        execution_type=ExecutionType.TRADE,
+                        status=OrderStatus.FILLED,
+                    )
+                    partial.side = meta["side"]
+                    partial.last_filled_price = fill_price
+                    partial.last_filled_quantity = executed
+                    partial.order_type = "LIMIT"   # resting GTX -> maker fill
+                    self.on_execution(partial)
                 order_event = OrderEvent(
                     contract_name=meta["symbol"],
                     order_id=order_id_str,

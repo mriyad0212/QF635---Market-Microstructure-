@@ -98,6 +98,9 @@ class SimulatedGateway:
 
             for symbol in self.symbols:
                 mid_price = float(row[symbol])
+                # Previous mid (before _update_synthetic_imbalance overwrites it) gives
+                # the bar's price direction, which we use to sign the synthetic trade.
+                prev_mid = self.last_mid.get(symbol)
                 synthetic_imbalance = self._update_synthetic_imbalance(symbol, mid_price)
                 book = self._build_order_book(
                     symbol=symbol,
@@ -115,11 +118,15 @@ class SimulatedGateway:
                 for callback in self.orderbook_callbacks:
                     callback(venue_order_book)
 
+                # Sign the synthetic trade by the bar's price move: an up-tick is an
+                # aggressive BUY (is_buyer_maker=False -> is_buy()=True), a down-tick an
+                # aggressive SELL. Hardcoding False pinned trade-flow imbalance at +1.0
+                # and biased flow-following strategies permanently long.
                 trade = AggTrade(
                     contract_name=symbol,
                     price=mid_price,
                     size=1.0,
-                    is_buyer_maker=False,
+                    is_buyer_maker=(prev_mid is not None and mid_price < prev_mid),
                 )
                 for callback in self.agg_trade_callbacks:
                     callback(trade)

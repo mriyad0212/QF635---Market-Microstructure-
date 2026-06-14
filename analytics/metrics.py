@@ -154,11 +154,15 @@ def max_drawdown(equity: Sequence[float]) -> dict[str, float]:
             peak = value
         drawdown = value - peak
         drawdown_pct = (drawdown / peak) if peak > 0.0 else 0.0
+        # Worst absolute and worst percentage drawdown are tracked independently:
+        # the deepest % leg can sit at a different (lower) peak than the deepest $
+        # leg, so the two must not be slaved to one comparison.
         if drawdown < worst_abs:
             worst_abs = drawdown
-            worst_pct = drawdown_pct
             peak_at_worst = peak
             trough_at_worst = value
+        if drawdown_pct < worst_pct:
+            worst_pct = drawdown_pct
     return {
         "max_drawdown": worst_abs,
         "max_drawdown_pct": worst_pct,
