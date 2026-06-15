@@ -82,7 +82,7 @@ See [SETUP.md](SETUP.md) to get the environment running.
 │   ├── latency_benchmark.py       Tick-to-decision latency benchmark (p50/p99/throughput)
 │   └── fetch_market_data.py       Downloads ~3 months (default 92d) Binance 1m OHLCV+volume + optional 1s slice (--hf-days)
 ├── standards/            Normalized trading field/policy names
-└── tests/                Unit + property tests (115)
+└── tests/                Unit + property tests (116)
 ```
 
 ---

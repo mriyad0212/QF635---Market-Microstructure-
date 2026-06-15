@@ -96,6 +96,7 @@ class TradingEngine:
         maker_fee_bps: float = 0.0,
         taker_fee_bps: float = 0.0,
         enable_publish: bool = True,
+        equity_history: int | None = None,
     ) -> None:
         # Headless backtests (the runner) disable dashboard publishing: writing the
         # full JSON state on every fill/requote dominates a long replay and is not
@@ -110,10 +111,11 @@ class TradingEngine:
         limits = risk_limits or RiskLimits()
         if circuit_breaker_pct > 0.0 and limits.max_drawdown_pct is None:
             limits.max_drawdown_pct = circuit_breaker_pct
-        self.risk_manager: RiskManager = RiskManager(
-            limits=limits, periods_per_year=periods_per_year,
-            sample_interval_seconds=risk_sample_interval,
-        )
+        risk_kwargs = {"limits": limits, "periods_per_year": periods_per_year,
+                       "sample_interval_seconds": risk_sample_interval}
+        if equity_history is not None:
+            risk_kwargs["equity_history"] = equity_history
+        self.risk_manager: RiskManager = RiskManager(**risk_kwargs)
         self.dashboard_store: DashboardStore = DashboardStore(
             dashboard_file or DASHBOARD_STATE_FILE
         )

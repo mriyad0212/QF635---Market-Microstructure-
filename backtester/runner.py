@@ -155,6 +155,7 @@ def run_single_backtest(
         maker_fee_bps=config.maker_fee_bps,
         taker_fee_bps=config.taker_fee_bps,
         enable_publish=False,   # headless: no dashboard disk I/O on the hot path
+        equity_history=config.equity_history,
     )
     engine.register_callbacks()
     gateway.run_backtest()

@@ -54,3 +54,8 @@ class BacktestConfig:
     #     (front-of-queue), the standard way a resting maker is hit; lets the maker
     #     actually capture the spread it quotes.
     fill_model: str = "cross"
+    # Equity-curve retention (samples). None keeps the RiskManager default bounded
+    # deque (fine for long live sessions). Report backtests set this to the full run
+    # length so the equity curve, Sharpe, drawdown and VaR are all computed over the
+    # whole replay and agree with the full-run P&L, instead of only the tail window.
+    equity_history: int | None = None
