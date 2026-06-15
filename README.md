@@ -1,10 +1,51 @@
 # QF635 — Market Microstructure & Algorithmic Trading
 
-Algorithmic trading system for Binance Futures (BTCUSDT testnet). Built in Rust + Python:
-Rust handles latency-critical market data and order execution; Python handles strategy logic,
-risk management, backtesting, and the monitoring dashboard.
+Algorithmic trading system for Binance USD-M perpetual futures (BTCUSDT / ETHUSDT / SOLUSDT).
+Built in Rust + Python: Rust handles latency-critical market data and order execution; Python
+handles strategy logic, risk management, backtesting, and the monitoring dashboard.
 
-See [SETUP.md](SETUP.md) to get the environment running.
+> **Working on the code (human teammate or AI agent)?** Read **[AGENTS.md](AGENTS.md)** for the
+> project goal, architecture, design rationale, and the hard constraints — e.g. never run
+> `python main.py --mode live` casually (it places testnet orders with `vault/` keys), and the
+> report headline is *rebate-driven*, not spread capture.
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+| Tool | Version |
+|---|---|
+| Python | 3.9+ (code targets 3.9; the Docker image uses 3.11) |
+| Rust | latest stable (1.70+), via https://rustup.rs |
+
+### Install
+
+```bash
+# 1. Virtual environment
+python3 -m venv .venv && source .venv/bin/activate     # Windows: .\.venv\Scripts\activate
+
+# 2. Python dependencies
+pip install -r requirements.txt
+
+# 3. Compile the Rust modules (not committed — each person compiles locally)
+for m in market_data aggregator execution; do (cd $m && python -m maturin develop); done
+```
+
+Recompile a crate (`python -m maturin develop`) only after editing its `.rs` files; Python
+files run directly with no build step.
+
+### API credentials (live/testnet only)
+
+Create `vault/secret_file.txt` in the project root (it is gitignored — never commit it):
+
+```
+API_KEY=your_testnet_api_key_here
+API_SECRET=your_testnet_api_secret_here
+```
+
+Get testnet keys from https://testnet.binancefuture.com. The demo and backtest need no keys.
 
 ---
 
@@ -28,7 +69,7 @@ See [SETUP.md](SETUP.md) to get the environment running.
 ┌─────────────────────────────────────────────────────────────────┐
 │                        Backtesting                              │
 │                                                                 │
-│  btcusdt_1s_30m.csv ──► SimulatedGateway ──► BacktestEngine    │
+│  crypto_1m_92d.csv ───► SimulatedGateway ──► BacktestEngine    │
 │                         resting GTX limits      │               │
 │                         per-bar fill check   Strategy           │
 │                                                 │               │
@@ -81,7 +122,6 @@ See [SETUP.md](SETUP.md) to get the environment running.
 │   ├── report_charts.py           Generates all report/deck figures + results table
 │   ├── latency_benchmark.py       Tick-to-decision latency benchmark (p50/p99/throughput)
 │   └── fetch_market_data.py       Downloads ~3 months (default 92d) Binance 1m OHLCV+volume + optional 1s slice (--hf-days)
-├── standards/            Normalized trading field/policy names
 └── tests/                Unit + property tests (116)
 ```
 
@@ -184,9 +224,6 @@ docker compose up --build  # opens dashboard at http://localhost:8052
 
 # Backtest all implemented strategies
 python backtest/main_strategy_backtest.py --strategy all
-
-# Existing command still works via compatibility wrapper
-python backtest/main_ma_backtest.py --strategy all
 
 # Tick-to-decision latency / throughput benchmark (what you watch in Docker)
 python tools/latency_benchmark.py --ticks 20000
@@ -325,5 +362,6 @@ and persist after container shutdown.
 3. **Calibrated queue fill model** — replace the touch/cross fill bracket with an
    intensity-calibrated (A, kappa) queue model for live sizing.
 
-4. **Compile `execution/`** — already fixed in SETUP.md; confirm teammates recompile after
-   pulling.
+4. **Recompile the Rust crates after pulling** — run `python -m maturin develop` in
+   `market_data/`, `aggregator/`, and `execution/` (see *Getting Started* above); compiled
+   binaries are not committed.

@@ -14,7 +14,7 @@ Any extra flags after --mode are passed through to the demo simulator, e.g.:
     python main.py --mode demo --symbols BTCUSDT,ETHUSDT --seed 7 --interval-seconds 0.5
 
 Live configuration (symbol, leverage, fees, risk limits, credentials) is read from
-live_trading/config.py + the vault credentials file; see SETUP.md.
+live_trading/config.py + the vault credentials file; see README.md (Getting Started).
 """
 
 from __future__ import annotations

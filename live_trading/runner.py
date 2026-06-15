@@ -86,7 +86,7 @@ def initialize_live_clients(config: LiveTradingConfig):
     api_key = os.getenv("API_KEY")
     api_secret = os.getenv("API_SECRET")
     if not api_key or not api_secret:
-        logging.error("No credentials found at %s; see SETUP.md", config.credentials_file)
+        logging.error("No credentials found at %s; see README.md (Getting Started)", config.credentials_file)
         sys.exit(1)
 
     from execution import ExecutionGateway

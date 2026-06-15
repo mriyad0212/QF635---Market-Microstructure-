@@ -1,21 +1,16 @@
 # API keys — never commit these under any circumstances
 vault/
 
+# Local agent/contributor working guides (kept out of the shipped repo)
 CLAUDE.md
+AGENTS.md
 *.env
 .env
-
-# Course materials (not part of the shipped code)
-/QF635 Project Report Guidelines.pdf
 
 # Downloaded market data (regenerate with tools/fetch_market_data.py). The small
 # bundled sample (btcusdt_1s_30m.csv) IS committed so the backtest runs out of the
 # box; the large 1-minute / 1-second downloads are not tracked.
 /backtest/data/crypto_*.csv
-
-# Internal planning / progress notes (not part of the shipped code)
-/progress.md
-/PLAN.md
 
 # Deliverables (report + slide-deck prompt + figures) are regenerated from code
 # (tools/report_charts.py, deliverables/presentation/chart_generator.py). We commit
